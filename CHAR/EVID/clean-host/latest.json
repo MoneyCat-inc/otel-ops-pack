@@ -1,9 +1,9 @@
 {
-  "run_id": "clean-host-e2e-20260823",
-  "date": "2026-08-23",
+  "run_id": "clean-host-e2e-20261129",
+  "date": "2026-11-29",
   "verdict": "GREEN",
-  "verdict_detail": "functional GREEN - verify-pipeline exit 0 on clean guest; clock estimated ~5-7 min (unmeasured, transcript broken); canary-test skipped (hangs on first Event Log source registration)",
+  "verdict_detail": "measured GREEN - gate clock 6.22 min (2026-11-29T01:46:46Z to 01:52:59Z, target 30), verify-pipeline exit 0, all nine wrapper steps exit 0 incl. canary-test (0.18 min, no hang); contamination check passed. Caveats: (1) the timing JSON left head_sha empty; head is inferred - main was b49b006c from 2026-11-25 through the clone; (2) checkpoint phase0-ready-20260813 already held August's Phase 0 state with collector 0.158.0; Phase 0 was re-run with the current script to reach 0.159.0 (--version read on the guest); (3) the guest needed a fixed address (the Default Switch gave no lease) and Virtual Machine Platform enabled by hand plus a restart before Docker started, all before the clock; (4) the wrapper printed PropertyNotFoundException at its $r.Aborted checks, so a failed middle step would not have stopped the run - the verdict rests on the recorded step exit codes and the clock, not on those checks; (5) the timing JSON stayed on the guest; these numbers were read from the operator's screenshots of it; (6) every guest step was typed by hand: the August copy of the Phase 0 script (pin 0.158.0) was run in place of the current one and corrected by a re-run before the clock started.",
   "collector": "0.159.0",
-  "head": "710f1608",
-  "recorded_by": "operator run 2026-08-23, seeded into freshness tracking 2026-08-25"
+  "head": "b49b006c",
+  "recorded_by": "operator run 2026-11-29 (guest steps by @fubumaki); host restore and record by Claude Code (local seat)"
 }
