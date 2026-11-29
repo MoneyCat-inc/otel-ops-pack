@@ -1,6 +1,6 @@
 {
   "source": "scripts/regenerate-scripts-registry.ps1",
-  "total": 169,
+  "total": 171,
   "scripts": [
     {
       "name": "analyze-sqlite.ps1",
@@ -906,6 +906,18 @@
       "name": "check-watchdog-freshness.ps1",
       "path": "scripts/windows/check-watchdog-freshness.ps1",
       "size": 1801,
+      "lane": "UTIL"
+    },
+    {
+      "name": "clean-host-stage.ps1",
+      "path": "scripts/windows/clean-host/clean-host-stage.ps1",
+      "size": 12651,
+      "lane": "UTIL"
+    },
+    {
+      "name": "push-clean-host-drill.ps1",
+      "path": "scripts/windows/clean-host/push-clean-host-drill.ps1",
+      "size": 4993,
       "lane": "UTIL"
     },
     {
