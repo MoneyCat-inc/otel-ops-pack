@@ -17,14 +17,26 @@ regardless of calendar.
 1. **Restore the clean snapshot** (host, elevated — nested virt needs host elevation for
    VM Connect/Hyper-V). Use the pre-Phase-0 checkpoint, not `docker-ready-*` (that one is for
    retrying after a failed Phase 0 without reinstalling Docker).
-2. **Phase 0** (guest, elevated): copy `scripts/windows/phase0-setup.ps1`, `RUN-PHASE0.cmd`,
-   and `scripts/windows/collector-version.txt` (sibling pin — else the embedded fallback runs)
-   to the guest; run `RUN-PHASE0.cmd`. Excluded from the gate clock. Writes `C:\Phase0\DONE.json`.
-3. **Gate clock** (guest, elevated): `scripts/windows/invoke-clean-host-e2e.ps1` (there is no
-   `RUN-GATE-CLOCK.cmd`) — first clone byte to
-   `verify-pipeline` exit 0. Known caveats: `canary-test.ps1` hangs on first Event Log source
-   registration (skip it; verify covers the canary); do not Ctrl+C the transcript or the clock
-   is lost (2026-08-23 lesson). Parameterise `run_id` before trusting the JSON it writes.
+2. **Push the drill files** (host, from a checkout of `main`, VM running):
+   `scripts/windows/clean-host/push-clean-host-drill.ps1`. It copies the Phase 0 script, the
+   pin, the gate wrapper and four numbered launchers to `C:\drill` in the guest with
+   `Copy-VMFile` (no guest password) and writes `drill-config.json` (run id, pin, fallback
+   address). Nothing is typed in the guest after this: each launcher asks for elevation itself
+   and stops with one plain line when its precondition is missing (2026-11-29 lesson: typed by
+   hand, the August copy of the Phase 0 script in the checkpoint's `C:\Phase0` was run twice).
+3. **Guest, in order** (double-click in `C:\drill`, accept the prompt):
+   - `1-NETWORK.cmd` — changes nothing if `github.com` answers; else sets the fallback fixed
+     address (the Default Switch changes range at host boot and may hand out no lease).
+   - `2-PHASE0.cmd` — enables the Virtual Machine Platform feature if absent (Docker needs it;
+     one restart), runs `phase0-setup.ps1`, and refuses unless `C:\Phase0\DONE.json` is from
+     this run and shows the pinned collector. Excluded from the gate clock.
+   - `3-GATE.cmd` — refuses if `C:\otel` exists or Phase 0 is not on the pin, waits for the
+     Docker engine, then runs `invoke-clean-host-e2e.ps1` with the run id — first clone byte to
+     `verify-pipeline` exit 0. Do not Ctrl+C or the clock is lost (2026-08-23 lesson).
+     `canary-test.ps1` hung on first Event Log source registration in August and ran in
+     0.18 min on 2026-11-29; the wrapper has no switch to skip it.
+   - `4-RESULT.cmd` — one screen with the clock, every step's exit code, the cloned commit,
+     the collector version and the timing JSON's SHA-256. Screenshot it for the record.
 4. **Record the run** — update `CHAR/EVID/clean-host/latest.json` (PR, non-docs lane):
    `run_id`, `date`, `verdict` (GREEN only if verify exited 0 **and** the clock was actually
    measured — a functional-but-unclocked run records its caveats in `verdict_detail`),
