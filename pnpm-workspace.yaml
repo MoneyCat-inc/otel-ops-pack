@@ -15,5 +15,4 @@ allowBuilds:
   prisma: true
   protobufjs: true
   sharp: true
-  sqlite3: true
   unrs-resolver: true

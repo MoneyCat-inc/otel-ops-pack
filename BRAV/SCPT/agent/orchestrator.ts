@@ -7,7 +7,7 @@
  * across the entire system.
  */
 
-import { Database } from 'sqlite3';
+import Database from 'better-sqlite3';
 import { promises as fs } from 'fs';
 // import path from 'path';
 
@@ -67,7 +67,7 @@ interface ECRRReport {
 }
 
 class AgentOrchestrator {
-  private db: Database;
+  private db: Database.Database;
   private agents: Map<string, AgentConfig> = new Map();
   private isRunning = false;
   private lockFile = '.agent/LOCK';
@@ -75,63 +75,73 @@ class AgentOrchestrator {
 
   constructor() {
     this.db = new Database('.agent/queue.db');
+    // The sqlite3 driver this file used before left foreign keys unenforced; better-sqlite3 enforces them by
+    // default. Keep the old behaviour: tasks and ECRR reports are written without their parent rows being checked.
+    this.db.pragma('foreign_keys = OFF');
     this.initializeDatabase();
     this.loadAgentConfigs();
   }
 
-  private async initializeDatabase(): Promise<void> {
-    return new Promise((resolve, _reject) => {
-      this.db.serialize(() => {
-        // Tasks table
-        this.db.run(`
-          CREATE TABLE IF NOT EXISTS tasks (
-            id TEXT PRIMARY KEY,
-            agent_id TEXT NOT NULL,
-            type TEXT NOT NULL,
-            priority TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending',
-            payload TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            started_at TEXT,
-            completed_at TEXT,
-            attempts INTEGER DEFAULT 0,
-            max_attempts INTEGER DEFAULT 3,
-            ecrr_report TEXT,
-            FOREIGN KEY (agent_id) REFERENCES agents (id)
-          )
-        `);
+  // `undefined` is written as NULL, as the sqlite3 driver did; made explicit here so it does not rest on the driver.
+  private bind(params: unknown[]): unknown[] {
+    return params.map(value => (value === undefined ? null : value));
+  }
 
-        // Agents table
-        this.db.run(`
-          CREATE TABLE IF NOT EXISTS agents (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            type TEXT NOT NULL,
-            enabled BOOLEAN DEFAULT 1,
-            budget_config TEXT NOT NULL,
-            schedule_config TEXT NOT NULL,
-            last_run TEXT,
-            status TEXT DEFAULT 'idle'
-          )
-        `);
+  private run(sql: string, params: unknown[] = []): Database.RunResult {
+    return this.db.prepare(sql).run(...this.bind(params));
+  }
 
-        // ECRR reports table
-        this.db.run(`
-          CREATE TABLE IF NOT EXISTS ecrr_reports (
-            id TEXT PRIMARY KEY,
-            task_id TEXT NOT NULL,
-            examine TEXT NOT NULL,
-            clean TEXT NOT NULL,
-            report TEXT NOT NULL,
-            role TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            FOREIGN KEY (task_id) REFERENCES tasks (id)
-          )
-        `);
+  private all(sql: string, params: unknown[] = []): any[] {
+    return this.db.prepare(sql).all(...this.bind(params));
+  }
 
-        resolve();
-      });
-    });
+  private initializeDatabase(): void {
+    // Tasks table
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        priority TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        payload TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        completed_at TEXT,
+        attempts INTEGER DEFAULT 0,
+        max_attempts INTEGER DEFAULT 3,
+        ecrr_report TEXT,
+        FOREIGN KEY (agent_id) REFERENCES agents (id)
+      )
+    `);
+
+    // Agents table
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS agents (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        type TEXT NOT NULL,
+        enabled BOOLEAN DEFAULT 1,
+        budget_config TEXT NOT NULL,
+        schedule_config TEXT NOT NULL,
+        last_run TEXT,
+        status TEXT DEFAULT 'idle'
+      )
+    `);
+
+    // ECRR reports table
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS ecrr_reports (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        examine TEXT NOT NULL,
+        clean TEXT NOT NULL,
+        report TEXT NOT NULL,
+        role TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (task_id) REFERENCES tasks (id)
+      )
+    `);
   }
 
   private async loadAgentConfigs(): Promise<void> {
@@ -185,25 +195,20 @@ class AgentOrchestrator {
   }
 
   private async upsertAgent(config: AgentConfig): Promise<void> {
-    return new Promise((resolve, _reject) => {
-      const stmt = this.db.prepare(`
+    this.run(
+      `
         INSERT OR REPLACE INTO agents (id, name, type, enabled, budget_config, schedule_config)
         VALUES (?, ?, ?, ?, ?, ?)
-      `);
-      
-      stmt.run(
+      `,
+      [
         config.id,
         config.name,
         config.type,
         config.enabled ? 1 : 0,
         JSON.stringify(config.budget),
-        JSON.stringify(config.schedule),
-        (err: any) => {
-          if (err) _reject(err);
-          else resolve();
-        }
-      );
-    });
+        JSON.stringify(config.schedule)
+      ]
+    );
   }
 
   async start(): Promise<void> {
@@ -394,16 +399,11 @@ class AgentOrchestrator {
   }
 
   private async getPendingTasks(agentId: string, limit: number): Promise<Task[]> {
-    return new Promise((resolve, _reject) => {
-      this.db.all(
-        'SELECT * FROM tasks WHERE agent_id = ? AND status = ? ORDER BY priority DESC, created_at ASC LIMIT ?',
-        [agentId, 'pending', limit],
-        (err, rows) => {
-          if (err) _reject(err);
-          else resolve(rows.map(this.mapRowToTask));
-        }
-      );
-    });
+    const rows = this.all(
+      'SELECT * FROM tasks WHERE agent_id = ? AND status = ? ORDER BY priority DESC, created_at ASC LIMIT ?',
+      [agentId, 'pending', limit]
+    );
+    return rows.map(this.mapRowToTask);
   }
 
   private mapRowToTask(row: any): Task {
@@ -424,63 +424,39 @@ class AgentOrchestrator {
   }
 
   private async updateTaskStatus(taskId: string, status: string): Promise<void> {
-    return new Promise((resolve, _reject) => {
-      const now = new Date().toISOString();
-      const updates: any = { status };
-      
-      if (status === 'processing') {
-        updates.started_at = now;
-      } else if (status === 'completed' || status === 'failed') {
-        updates.completed_at = now;
-      }
+    const now = new Date().toISOString();
+    const updates: any = { status };
 
-      const setClause = Object.keys(updates).map(key => `${key} = ?`).join(', ');
-      const values = Object.values(updates);
-      values.push(taskId);
+    if (status === 'processing') {
+      updates.started_at = now;
+    } else if (status === 'completed' || status === 'failed') {
+      updates.completed_at = now;
+    }
 
-      this.db.run(
-        `UPDATE tasks SET ${setClause} WHERE id = ?`,
-        values,
-        (err: any) => {
-          if (err) _reject(err);
-          else resolve();
-        }
-      );
-    });
+    const setClause = Object.keys(updates).map(key => `${key} = ?`).join(', ');
+    const values = Object.values(updates);
+    values.push(taskId);
+
+    this.run(`UPDATE tasks SET ${setClause} WHERE id = ?`, values);
   }
 
   private async updateTaskECRR(taskId: string, ecrrReport: ECRRReport): Promise<void> {
-    return new Promise((resolve, _reject) => {
-      this.db.run(
-        'UPDATE tasks SET ecrr_report = ? WHERE id = ?',
-        [JSON.stringify(ecrrReport), taskId],
-        (err: any) => {
-          if (err) _reject(err);
-          else resolve();
-        }
-      );
-    });
+    this.run('UPDATE tasks SET ecrr_report = ? WHERE id = ?', [JSON.stringify(ecrrReport), taskId]);
   }
 
   private async saveECRRReport(taskId: string, ecrrReport: ECRRReport): Promise<void> {
-    return new Promise((resolve, _reject) => {
-      this.db.run(
-        'INSERT INTO ecrr_reports (id, task_id, examine, clean, report, role, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        [
-          `ecrr-${taskId}-${Date.now()}`,
-          taskId,
-          JSON.stringify(ecrrReport.examine),
-          JSON.stringify(ecrrReport.clean),
-          JSON.stringify(ecrrReport.report),
-          JSON.stringify(ecrrReport.role),
-          new Date().toISOString()
-        ],
-        (err: any) => {
-          if (err) _reject(err);
-          else resolve();
-        }
-      );
-    });
+    this.run(
+      'INSERT INTO ecrr_reports (id, task_id, examine, clean, report, role, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [
+        `ecrr-${taskId}-${Date.now()}`,
+        taskId,
+        JSON.stringify(ecrrReport.examine),
+        JSON.stringify(ecrrReport.clean),
+        JSON.stringify(ecrrReport.report),
+        JSON.stringify(ecrrReport.role),
+        new Date().toISOString()
+      ]
+    );
   }
 
   private async captureEnvironment(): Promise<any> {
@@ -537,33 +513,16 @@ class AgentOrchestrator {
   }
 
   private async getTaskCounts(): Promise<any> {
-    return new Promise((resolve, _reject) => {
-      this.db.all(
-        'SELECT status, COUNT(*) as count FROM tasks GROUP BY status',
-        (err, rows) => {
-          if (err) _reject(err);
-          else {
-            const counts: any = {};
-            rows.forEach((row: any) => {
-              counts[row.status] = row.count;
-            });
-            resolve(counts);
-          }
-        }
-      );
+    const rows = this.all('SELECT status, COUNT(*) as count FROM tasks GROUP BY status');
+    const counts: any = {};
+    rows.forEach((row: any) => {
+      counts[row.status] = row.count;
     });
+    return counts;
   }
 
   private async getAgentStatuses(): Promise<any> {
-    return new Promise((resolve, _reject) => {
-      this.db.all(
-        'SELECT id, name, status, last_run FROM agents',
-        (err, rows) => {
-          if (err) _reject(err);
-          else resolve(rows);
-        }
-      );
-    });
+    return this.all('SELECT id, name, status, last_run FROM agents');
   }
 
   private async markTaskFailed(taskId: string, error: string): Promise<void> {

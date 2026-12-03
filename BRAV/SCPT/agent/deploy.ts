@@ -108,7 +108,7 @@ class AgentSystemDeployment {
     }
 
     // Check required dependencies
-    const requiredDeps = ['sqlite3', 'tsx'];
+    const requiredDeps = ['better-sqlite3', 'tsx'];
     for (const dep of requiredDeps) {
       try {
         require.resolve(dep);
