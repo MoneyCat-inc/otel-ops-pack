@@ -7,7 +7,7 @@
  * for better concurrency and offline isolation capabilities.
  */
 
-import { Database } from 'sqlite3';
+import Database from 'better-sqlite3';
 import { promises as fs } from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -37,7 +37,7 @@ interface QueueConfig {
 }
 
 class SQLiteQueueManager {
-  private db: Database;
+  private db: Database.Database;
   private config: QueueConfig;
   private isOffline: boolean = false;
   private processingJobs: Set<string> = new Set();
@@ -54,83 +54,95 @@ class SQLiteQueueManager {
     };
 
     this.db = new Database(this.config.dbPath);
+    // The sqlite3 driver this file used before left foreign keys unenforced; better-sqlite3 enforces them by
+    // default. Keep the old behaviour: cleanupOldJobs deletes jobs whose history rows stay behind.
+    this.db.pragma('foreign_keys = OFF');
     this.initializeDatabase();
     this.setupOfflineDetection();
   }
 
-  private async initializeDatabase(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const ensureColumn = (column: string, definition: string) => {
-        this.db.run(`ALTER TABLE jobs ADD COLUMN ${definition}`, (err) => {
-          if (err && !/duplicate column name/i.test(err.message)) {
-            console.warn(`Failed to ensure column ${column}: ${err.message}`);
-          }
-        });
-      };
+  // `undefined` is written as NULL, as the sqlite3 driver did; made explicit here so it does not rest on the driver.
+  private bind(params: unknown[]): unknown[] {
+    return params.map(value => (value === undefined ? null : value));
+  }
 
-      this.db.serialize(() => {
-        // Enable WAL mode for better concurrency
-        if (this.config.walMode) {
-          this.db.run('PRAGMA journal_mode=WAL', (err) => {
-            if (err) {
-              console.warn('Failed to enable WAL mode:', err.message);
-            }
-          });
+  private run(sql: string, params: unknown[] = []): Database.RunResult {
+    return this.db.prepare(sql).run(...this.bind(params));
+  }
+
+  private all(sql: string, params: unknown[] = []): any[] {
+    return this.db.prepare(sql).all(...this.bind(params));
+  }
+
+  private initializeDatabase(): void {
+    const ensureColumn = (column: string, definition: string) => {
+      try {
+        this.db.exec(`ALTER TABLE jobs ADD COLUMN ${definition}`);
+      } catch (err: any) {
+        if (!/duplicate column name/i.test(err.message)) {
+          console.warn(`Failed to ensure column ${column}: ${err.message}`);
         }
+      }
+    };
 
-        // Create jobs table
-        this.db.run(`
-          CREATE TABLE IF NOT EXISTS jobs (
-            id TEXT PRIMARY KEY,
-            type TEXT NOT NULL,
-            priority INTEGER DEFAULT 0,
-            payload TEXT NOT NULL,
-            status TEXT DEFAULT 'pending',
-            created_at TEXT NOT NULL,
-            started_at TEXT,
-            completed_at TEXT,
-            attempts INTEGER DEFAULT 0,
-            max_attempts INTEGER DEFAULT 3,
-            agent_id TEXT,
-            metadata TEXT DEFAULT '{}'
-          )
-        `);
-        ensureColumn('agent_id', 'agent_id TEXT');
-        ensureColumn('metadata', "metadata TEXT DEFAULT '{}'");
-        this.db.run(`CREATE INDEX IF NOT EXISTS idx_jobs_status_priority ON jobs (status, priority DESC)`);
-        this.db.run(`CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs (created_at)`);
-        this.db.run(`CREATE INDEX IF NOT EXISTS idx_jobs_agent_id ON jobs (agent_id)`);
+    // Enable WAL mode for better concurrency
+    if (this.config.walMode) {
+      try {
+        this.db.pragma('journal_mode = WAL');
+      } catch (err: any) {
+        console.warn('Failed to enable WAL mode:', err.message);
+      }
+    }
 
-        // Create job history table for audit trail
-        this.db.run(`
-          CREATE TABLE IF NOT EXISTS job_history (
-            id TEXT PRIMARY KEY,
-            job_id TEXT NOT NULL,
-            status TEXT NOT NULL,
-            timestamp TEXT NOT NULL,
-            message TEXT,
-            metadata TEXT DEFAULT '{}',
-            FOREIGN KEY (job_id) REFERENCES jobs (id)
-          )
-        `);
+    // Create jobs table
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY,
+        type TEXT NOT NULL,
+        priority INTEGER DEFAULT 0,
+        payload TEXT NOT NULL,
+        status TEXT DEFAULT 'pending',
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        completed_at TEXT,
+        attempts INTEGER DEFAULT 0,
+        max_attempts INTEGER DEFAULT 3,
+        agent_id TEXT,
+        metadata TEXT DEFAULT '{}'
+      )
+    `);
+    ensureColumn('agent_id', 'agent_id TEXT');
+    ensureColumn('metadata', "metadata TEXT DEFAULT '{}'");
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_jobs_status_priority ON jobs (status, priority DESC)`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs (created_at)`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_jobs_agent_id ON jobs (agent_id)`);
 
-        // Create queue metrics table
-        this.db.run(`
-          CREATE TABLE IF NOT EXISTS queue_metrics (
-            id TEXT PRIMARY KEY,
-            timestamp TEXT NOT NULL,
-            pending_count INTEGER DEFAULT 0,
-            processing_count INTEGER DEFAULT 0,
-            completed_count INTEGER DEFAULT 0,
-            failed_count INTEGER DEFAULT 0,
-            avg_processing_time REAL DEFAULT 0,
-            throughput_per_minute REAL DEFAULT 0
-          )
-        `);
+    // Create job history table for audit trail
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS job_history (
+        id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        timestamp TEXT NOT NULL,
+        message TEXT,
+        metadata TEXT DEFAULT '{}',
+        FOREIGN KEY (job_id) REFERENCES jobs (id)
+      )
+    `);
 
-        resolve();
-      });
-    });
+    // Create queue metrics table
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS queue_metrics (
+        id TEXT PRIMARY KEY,
+        timestamp TEXT NOT NULL,
+        pending_count INTEGER DEFAULT 0,
+        processing_count INTEGER DEFAULT 0,
+        completed_count INTEGER DEFAULT 0,
+        failed_count INTEGER DEFAULT 0,
+        avg_processing_time REAL DEFAULT 0,
+        throughput_per_minute REAL DEFAULT 0
+      )
+    `);
   }
 
   private setupOfflineDetection(): void {
@@ -165,82 +177,57 @@ class SQLiteQueueManager {
       ...job
     };
 
-    return new Promise((resolve, reject) => {
-      this.db.run(
-        `INSERT INTO jobs (id, type, priority, payload, status, created_at, attempts, max_attempts, agent_id, metadata)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          fullJob.id,
-          fullJob.type,
-          fullJob.priority,
-          JSON.stringify(fullJob.payload),
-          fullJob.status,
-          fullJob.createdAt,
-          fullJob.attempts,
-          fullJob.maxAttempts,
-          fullJob.agentId || null,
-          JSON.stringify(fullJob.metadata)
-        ],
-        function(err) {
-          if (err) {
-            reject(err);
-          } else {
-            resolve(jobId);
-          }
-        }
-      );
-    });
+    this.run(
+      `INSERT INTO jobs (id, type, priority, payload, status, created_at, attempts, max_attempts, agent_id, metadata)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        fullJob.id,
+        fullJob.type,
+        fullJob.priority,
+        JSON.stringify(fullJob.payload),
+        fullJob.status,
+        fullJob.createdAt,
+        fullJob.attempts,
+        fullJob.maxAttempts,
+        fullJob.agentId || null,
+        JSON.stringify(fullJob.metadata)
+      ]
+    );
+    return jobId;
   }
 
   async dequeue(agentId: string, maxJobs: number = 1): Promise<QueueJob[]> {
-    return new Promise((resolve, reject) => {
-      // Get jobs that are not being processed and within concurrency limits
-      this.db.all(
-        `SELECT * FROM jobs 
-         WHERE status = 'pending' 
-         AND (agent_id IS NULL OR agent_id = ?)
-         AND id NOT IN (SELECT id FROM jobs WHERE status = 'processing')
-         ORDER BY priority DESC, created_at ASC 
-         LIMIT ?`,
-        [agentId, maxJobs],
-        (err, rows) => {
-          if (err) {
-            reject(err);
-            return;
-          }
+    // Get jobs that are not being processed and within concurrency limits
+    const rows = this.all(
+      `SELECT * FROM jobs
+       WHERE status = 'pending'
+       AND (agent_id IS NULL OR agent_id = ?)
+       AND id NOT IN (SELECT id FROM jobs WHERE status = 'processing')
+       ORDER BY priority DESC, created_at ASC
+       LIMIT ?`,
+      [agentId, maxJobs]
+    );
 
-          const jobs = rows.map(this.mapRowToJob);
-          
-          // Mark jobs as processing
-          if (jobs.length > 0) {
-            const jobIds = jobs.map(job => job.id);
-            this.markJobsAsProcessing(jobIds, agentId)
-              .then(() => resolve(jobs))
-              .catch(reject);
-          } else {
-            resolve([]);
-          }
-        }
-      );
-    });
+    const jobs = rows.map(this.mapRowToJob);
+
+    // Mark jobs as processing
+    if (jobs.length > 0) {
+      const jobIds = jobs.map(job => job.id);
+      await this.markJobsAsProcessing(jobIds, agentId);
+    }
+    return jobs;
   }
 
   private async markJobsAsProcessing(jobIds: string[], agentId: string): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const placeholders = jobIds.map(() => '?').join(',');
-      const now = new Date().toISOString();
+    const placeholders = jobIds.map(() => '?').join(',');
+    const now = new Date().toISOString();
 
-      this.db.run(
-        `UPDATE jobs 
-         SET status = 'processing', started_at = ?, agent_id = ?, attempts = attempts + 1
-         WHERE id IN (${placeholders})`,
-        [now, agentId, ...jobIds],
-        (err) => {
-          if (err) reject(err);
-          else resolve();
-        }
-      );
-    });
+    this.run(
+      `UPDATE jobs
+       SET status = 'processing', started_at = ?, agent_id = ?, attempts = attempts + 1
+       WHERE id IN (${placeholders})`,
+      [now, agentId, ...jobIds]
+    );
   }
 
   async completeJob(jobId: string, result?: any): Promise<void> {
@@ -260,13 +247,11 @@ class SQLiteQueueManager {
       
       // Schedule retry
       setTimeout(() => {
-        this.db.run(
-          'UPDATE jobs SET status = ? WHERE id = ?',
-          ['pending', jobId],
-          (err) => {
-            if (err) console.error('Failed to reset job status:', err);
-          }
-        );
+        try {
+          this.run('UPDATE jobs SET status = ? WHERE id = ?', ['pending', jobId]);
+        } catch (err) {
+          console.error('Failed to reset job status:', err);
+        }
       }, this.config.retryDelay);
     } else {
       // Mark as permanently failed
@@ -275,225 +260,136 @@ class SQLiteQueueManager {
   }
 
   private async updateJobStatus(jobId: string, status: string, metadata?: any): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const now = new Date().toISOString();
-      const updates: any = { status };
-      
-      if (status === 'completed' || status === 'failed') {
-        updates.completed_at = now;
-      }
+    const now = new Date().toISOString();
+    const updates: any = { status };
 
-      let query = 'UPDATE jobs SET status = ?, completed_at = ?';
-      let params: any[] = [status, updates.completed_at];
+    if (status === 'completed' || status === 'failed') {
+      updates.completed_at = now;
+    }
 
-      if (metadata) {
-        query += ', metadata = ?';
-        params.push(JSON.stringify(metadata));
-      }
+    let query = 'UPDATE jobs SET status = ?, completed_at = ?';
+    let params: any[] = [status, updates.completed_at];
 
-      query += ' WHERE id = ?';
-      params.push(jobId);
+    if (metadata) {
+      query += ', metadata = ?';
+      params.push(JSON.stringify(metadata));
+    }
 
-      this.db.run(query, params, (err) => {
-        if (err) {
-          reject(err);
-        } else {
-          // Log to history
-          this.logJobHistory(jobId, status, metadata?.error || 'Job completed')
-            .then(() => resolve())
-            .catch(reject);
-        }
-      });
-    });
+    query += ' WHERE id = ?';
+    params.push(jobId);
+
+    this.run(query, params);
+    // Log to history
+    await this.logJobHistory(jobId, status, metadata?.error || 'Job completed');
   }
 
   private async logJobHistory(jobId: string, status: string, message: string): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const historyId = this.generateJobId();
-      const now = new Date().toISOString();
+    const historyId = this.generateJobId();
+    const now = new Date().toISOString();
 
-      this.db.run(
-        'INSERT INTO job_history (id, job_id, status, timestamp, message) VALUES (?, ?, ?, ?, ?)',
-        [historyId, jobId, status, now, message],
-        (err) => {
-          if (err) reject(err);
-          else resolve();
-        }
-      );
-    });
+    this.run(
+      'INSERT INTO job_history (id, job_id, status, timestamp, message) VALUES (?, ?, ?, ?, ?)',
+      [historyId, jobId, status, now, message]
+    );
   }
 
   async getJob(jobId: string): Promise<QueueJob | null> {
-    return new Promise((resolve, reject) => {
-      this.db.get(
-        'SELECT * FROM jobs WHERE id = ?',
-        [jobId],
-        (err, row) => {
-          if (err) {
-            reject(err);
-          } else if (row) {
-            resolve(this.mapRowToJob(row));
-          } else {
-            resolve(null);
-          }
-        }
-      );
-    });
+    const row = this.all('SELECT * FROM jobs WHERE id = ?', [jobId])[0];
+    return row ? this.mapRowToJob(row) : null;
   }
 
   async getQueueStats(): Promise<any> {
-    return new Promise((resolve, reject) => {
-      this.db.all(
-        `SELECT 
-           status,
-           COUNT(*) as count,
-           AVG(CASE WHEN completed_at IS NOT NULL 
-               THEN (julianday(completed_at) - julianday(started_at)) * 24 * 60 * 60 * 1000 
-               ELSE NULL END) as avg_processing_time_ms
-         FROM jobs 
-         GROUP BY status`,
-        (err, rows) => {
-          if (err) {
-            reject(err);
-          } else {
-            const stats: any = {};
-            rows.forEach((row: any) => {
-              stats[row.status] = {
-                count: row.count,
-                avgProcessingTime: row.avg_processing_time_ms || 0
-              };
-            });
-            resolve(stats);
-          }
-        }
-      );
+    const rows = this.all(
+      `SELECT
+         status,
+         COUNT(*) as count,
+         AVG(CASE WHEN completed_at IS NOT NULL
+             THEN (julianday(completed_at) - julianday(started_at)) * 24 * 60 * 60 * 1000
+             ELSE NULL END) as avg_processing_time_ms
+       FROM jobs
+       GROUP BY status`
+    );
+    const stats: any = {};
+    rows.forEach((row: any) => {
+      stats[row.status] = {
+        count: row.count,
+        avgProcessingTime: row.avg_processing_time_ms || 0
+      };
     });
+    return stats;
   }
 
   async getJobHistory(jobId: string): Promise<any[]> {
-    return new Promise((resolve, reject) => {
-      this.db.all(
-        'SELECT * FROM job_history WHERE job_id = ? ORDER BY timestamp ASC',
-        [jobId],
-        (err, rows) => {
-          if (err) reject(err);
-          else resolve(rows);
-        }
-      );
-    });
+    return this.all('SELECT * FROM job_history WHERE job_id = ? ORDER BY timestamp ASC', [jobId]);
   }
 
   async cleanupOldJobs(olderThanDays: number = 7): Promise<number> {
-    return new Promise((resolve, reject) => {
-      const cutoffDate = new Date();
-      cutoffDate.setDate(cutoffDate.getDate() - olderThanDays);
-      const cutoffISO = cutoffDate.toISOString();
+    const cutoffDate = new Date();
+    cutoffDate.setDate(cutoffDate.getDate() - olderThanDays);
+    const cutoffISO = cutoffDate.toISOString();
 
-      this.db.run(
-        'DELETE FROM jobs WHERE completed_at IS NOT NULL AND completed_at < ?',
-        [cutoffISO],
-        function(err) {
-          if (err) {
-            reject(err);
-          } else {
-            resolve(this.changes);
-          }
-        }
-      );
-    });
+    return this.run('DELETE FROM jobs WHERE completed_at IS NOT NULL AND completed_at < ?', [cutoffISO]).changes;
   }
 
   async exportQueueData(): Promise<any> {
-    return new Promise((resolve, reject) => {
-      this.db.all(
-        'SELECT * FROM jobs ORDER BY created_at DESC',
-        (err, jobs) => {
-          if (err) {
-            reject(err);
-            return;
-          }
+    const jobs = this.all('SELECT * FROM jobs ORDER BY created_at DESC');
+    const history = this.all('SELECT * FROM job_history ORDER BY timestamp DESC');
 
-          this.db.all(
-            'SELECT * FROM job_history ORDER BY timestamp DESC',
-            (err, history) => {
-              if (err) {
-                reject(err);
-                return;
-              }
-
-              resolve({
-                jobs: jobs.map(this.mapRowToJob),
-                history,
-                exportedAt: new Date().toISOString()
-              });
-            }
-          );
-        }
-      );
-    });
+    return {
+      jobs: jobs.map(this.mapRowToJob),
+      history,
+      exportedAt: new Date().toISOString()
+    };
   }
 
   async importQueueData(data: any): Promise<void> {
-    return new Promise((resolve, reject) => {
-      this.db.serialize(() => {
-        this.db.run('BEGIN TRANSACTION');
+    // One transaction, as before. A row that cannot be written now rolls the whole import back and rejects;
+    // with the sqlite3 driver the error of a single row was dropped and the rest was committed.
+    const importAll = this.db.transaction(() => {
+      // Import jobs
+      const jobStmt = this.db.prepare(`
+        INSERT OR REPLACE INTO jobs
+        (id, type, priority, payload, status, created_at, started_at, completed_at, attempts, max_attempts, agent_id, metadata)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
 
-        // Import jobs
-        const jobStmt = this.db.prepare(`
-          INSERT OR REPLACE INTO jobs 
-          (id, type, priority, payload, status, created_at, started_at, completed_at, attempts, max_attempts, agent_id, metadata)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
+      data.jobs.forEach((job: QueueJob) => {
+        jobStmt.run(...this.bind([
+          job.id,
+          job.type,
+          job.priority,
+          JSON.stringify(job.payload),
+          job.status,
+          job.createdAt,
+          job.startedAt || null,
+          job.completedAt || null,
+          job.attempts,
+          job.maxAttempts,
+          job.agentId || null,
+          JSON.stringify(job.metadata)
+        ]));
+      });
 
-        data.jobs.forEach((job: QueueJob) => {
-          jobStmt.run(
-            job.id,
-            job.type,
-            job.priority,
-            JSON.stringify(job.payload),
-            job.status,
-            job.createdAt,
-            job.startedAt || null,
-            job.completedAt || null,
-            job.attempts,
-            job.maxAttempts,
-            job.agentId || null,
-            JSON.stringify(job.metadata)
-          );
-        });
+      // Import history
+      const historyStmt = this.db.prepare(`
+        INSERT OR REPLACE INTO job_history
+        (id, job_id, status, timestamp, message, metadata)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `);
 
-        jobStmt.finalize();
-
-        // Import history
-        const historyStmt = this.db.prepare(`
-          INSERT OR REPLACE INTO job_history 
-          (id, job_id, status, timestamp, message, metadata)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `);
-
-        data.history.forEach((entry: any) => {
-          historyStmt.run(
-            entry.id,
-            entry.job_id,
-            entry.status,
-            entry.timestamp,
-            entry.message,
-            JSON.stringify(entry.metadata || {})
-          );
-        });
-
-        historyStmt.finalize();
-
-        this.db.run('COMMIT', (err) => {
-          if (err) {
-            this.db.run('ROLLBACK');
-            reject(err);
-          } else {
-            resolve();
-          }
-        });
+      data.history.forEach((entry: any) => {
+        historyStmt.run(...this.bind([
+          entry.id,
+          entry.job_id,
+          entry.status,
+          entry.timestamp,
+          entry.message,
+          JSON.stringify(entry.metadata || {})
+        ]));
       });
     });
+
+    importAll();
   }
 
   private mapRowToJob(row: any): QueueJob {
@@ -518,12 +414,7 @@ class SQLiteQueueManager {
   }
 
   async close(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      this.db.close((err) => {
-        if (err) reject(err);
-        else resolve();
-      });
-    });
+    this.db.close();
   }
 
   // Offline isolation methods
