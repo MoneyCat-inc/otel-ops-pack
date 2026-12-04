@@ -173,8 +173,11 @@ function Invoke-GateClock {
     $clockStart = Get-Date
     $steps = [System.Collections.ArrayList]::new()
     $failed = $false
-    $headSha = ''
-    $abortReason = ''
+    # The step bodies and Run-Step run in scopes of their own and write these two with `$script:`, so they are
+    # read with `$script:` as well. As locals of this function they stayed empty: head_sha was "" in the timing
+    # JSON of 2026-11-29, and a clock abort lost its reason.
+    $script:headSha = ''
+    $script:abortReason = ''
 
     # Resolve pwsh path
     $pwsh = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
@@ -196,7 +199,11 @@ function Invoke-GateClock {
         $t0 = Get-Date
         $exitCode = 0
         try {
-            & $Body
+            # A step's output goes to the screen, not into this function's result. Left in the pipeline it came
+            # back in front of the hashtable below, `$r` was a list, and `$r.Aborted` raised
+            # PropertyNotFoundException under strict mode: the checks after each step were skipped, so a failed
+            # install-or-repair or health-check did not stop the run (seen 2026-11-29).
+            & $Body | Out-Host
             if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
                 $exitCode = $LASTEXITCODE
             }
@@ -306,7 +313,7 @@ function Invoke-GateClock {
     $verifyExit = if ($verifyStep) { $verifyStep.exit_code } else { 1 }
 
     # Determine status
-    $status = if ($clockExceeded -or $abortReason) {
+    $status = if ($clockExceeded -or $script:abortReason) {
         'RED'
     } elseif ($verifyExit -ne 0 -or $failed) {
         'RED'
@@ -320,10 +327,10 @@ function Invoke-GateClock {
         ClockStartUtc = $clockStart.ToUniversalTime().ToString('o')
         ClockStopUtc  = $clockEnd.ToUniversalTime().ToString('o')
         VerifyExit    = $verifyExit
-        HeadSha       = $headSha
+        HeadSha       = $script:headSha
         Steps         = $steps
         ClockExceeded = $clockExceeded
-        AbortReason   = $abortReason
+        AbortReason   = $script:abortReason
         Failed        = $failed
     }
 }
