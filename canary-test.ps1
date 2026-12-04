@@ -1,5 +1,13 @@
 # Canary Test Script
 # Updated with progress indicators for better user experience
+#
+# Exit codes: without -FailOnSendError the script ends with exit 0 whatever was written or sent (each failure is a
+# [WARN] line). With -FailOnSendError it exits 2 when the OTLP trace or the OTLP log could not be sent to any
+# endpoint. The log file and the Windows Event Log entry stay warnings under the switch too.
+param(
+    [switch]$FailOnSendError
+)
+$sendFailures = @()
 
 # Import progress indicators module
 . .\BRAV\SCPT\progress-indicators.ps1
@@ -116,6 +124,7 @@ try {
 } catch {
     Stop-SpinnerJob -Job $spinnerJob
     Write-Host "[WARN] Failed to send OTLP trace: $($_.Exception.Message)" -ForegroundColor Yellow
+    $sendFailures += 'trace'
 }
 
 # OTLP log
@@ -155,6 +164,7 @@ try {
 } catch {
     Stop-SpinnerJob -Job $spinnerJob
     Write-Host "[WARN] Failed to send OTLP log: $($_.Exception.Message)" -ForegroundColor Yellow
+    $sendFailures += 'log'
 }
 
 Write-Host "-- Verification Steps --" -ForegroundColor Cyan
@@ -164,5 +174,10 @@ Write-Host "3. Windows Event Viewer -> Application -> Source 'SigNoz-Canary'" -F
 Write-Host "4. Confirm canary log file updated at $logFile" -ForegroundColor White
 
 Write-Host "Run operator-pipeline-check.ps1 and scripts\verify-integration.ps1 after a few seconds to confirm ingestion." -ForegroundColor Yellow
+
+if ($FailOnSendError -and $sendFailures.Count -gt 0) {
+    Write-Host "[FAIL] OTLP send failed for: $($sendFailures -join ', ') (-FailOnSendError)" -ForegroundColor Red
+    exit 2
+}
 
 

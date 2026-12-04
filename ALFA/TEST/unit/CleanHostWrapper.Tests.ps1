@@ -37,6 +37,17 @@ Describe 'Clean-host gate wrapper: the gate clock' {
                 "`$code = [int]([Environment]::GetEnvironmentVariable('$var')); exit `$code"
             ) | Set-Content -Path $path -Encoding utf8
         }
+        # The stub of canary-test.ps1 has the switch of the real one. With STUB_CANARY_SEND_FAILS set it prints a
+        # [WARN] line and exits 2 only under -FailOnSendError, 0 without it: a run that then stops shows that the
+        # wrapper passed the switch.
+        @(
+            'param([switch]$FailOnSendError)'
+            "Write-Output 'stub canary-test line 1'"
+            "Write-Output 'stub canary-test line 2'"
+            "Add-Content -Path `$env:STUB_CALLS -Value 'canary-test'"
+            "if (`$env:STUB_CANARY_SEND_FAILS) { Write-Output '[WARN] stub: send failed'; if (`$FailOnSendError) { exit 2 }; exit 0 }"
+            "`$code = [int]([Environment]::GetEnvironmentVariable('STUB_EXIT_canary_test')); exit `$code"
+        ) | Set-Content -Path (Join-Path $script:Origin 'canary-test.ps1') -Encoding utf8
         Set-Content -Path (Join-Path $script:Origin 'config.yaml') -Value 'stub: true' -Encoding utf8
         git -C $script:Origin init --quiet 2>&1 | Out-Null
         git -C $script:Origin add -A 2>&1 | Out-Null
@@ -74,7 +85,7 @@ Set-Location $start
 
         $script:Run = 0
         function script:Invoke-Clock {
-            param([hashtable]$Exit = @{}, [int]$MaxMinutes = 30)
+            param([hashtable]$Exit = @{}, [int]$MaxMinutes = 30, [hashtable]$Env = @{})
             $script:Run++
             $work = Join-Path $TestDrive "run$($script:Run)"
             New-Item -ItemType Directory -Path $work -Force | Out-Null
@@ -83,6 +94,7 @@ Set-Location $start
             $old = @{}
             $set = @{ STUB_CALLS = $calls }
             foreach ($k in $Exit.Keys) { $set['STUB_EXIT_' + ($k -replace '-', '_')] = [string]$Exit[$k] }
+            foreach ($k in $Env.Keys) { $set[$k] = [string]$Env[$k] }
             foreach ($k in $set.Keys) { $old[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $set[$k]) }
             try {
                 $out = & $script:Pwsh -NoProfile -File $script:Driver -Wrapper $script:Wrapper -RepoUrl $script:Origin `
@@ -143,6 +155,14 @@ Set-Location $start
         It 'keeps the exit code of canary-test itself in the record' {
             $r = Invoke-Clock -Exit @{ 'canary-test' = 5 }
             ($r.Result.steps | Where-Object { $_.name -eq 'canary-test' }).exit_code | Should -Be 5
+        }
+        It 'passes -FailOnSendError: a canary-test whose send failed stops the run with exit code 2' {
+            $r = Invoke-Clock -Env @{ STUB_CANARY_SEND_FAILS = '1' }
+            $r.Output | Should -Match '\[WARN\] stub: send failed'
+            ($r.Result.steps | Where-Object { $_.name -eq 'canary-test' }).exit_code | Should -Be 2
+            $r.Steps[-1] | Should -Be 'canary-test'
+            $r.Calls | Should -Not -Contain 'verify-pipeline'
+            $r.Result.status | Should -Be 'RED'
         }
         It 'is RED when verify-pipeline fails' {
             $r = Invoke-Clock -Exit @{ 'verify-pipeline' = 7 }

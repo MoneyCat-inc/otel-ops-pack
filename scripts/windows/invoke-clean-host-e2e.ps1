@@ -288,10 +288,11 @@ function Invoke-GateClock {
         if (-not $failed) {
             # A canary-test that exits non-zero ends the run RED, and verify-pipeline does not run (operator's
             # decision of 2026-12-04). The step does not throw, so the timing JSON keeps the script's own exit code.
-            # canary-test.ps1 has no `exit` statement and catches its own failures to write or send: each is a
-            # [WARN] line there and the script still exits 0. It exits non-zero only on an error it does not catch.
+            # The wrapper passes -FailOnSendError: canary-test.ps1 then exits 2 when the OTLP trace or the OTLP log
+            # could not be sent to any endpoint. Without the switch the script exits 0 whatever was sent, and so it
+            # does for its other callers. A failed write of the log file or the Event Log entry stays a [WARN] line.
             $r = Run-Step 'canary-test' {
-                & $pwsh -NoProfile -File .\canary-test.ps1
+                & $pwsh -NoProfile -File .\canary-test.ps1 -FailOnSendError
             }
             if ($r.Aborted) { $failed = $true }
             elseif ($r.ExitCode -ne 0) { $failed = $true }
