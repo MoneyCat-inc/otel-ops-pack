@@ -971,7 +971,7 @@
     {
       "name": "invoke-clean-host-e2e.ps1",
       "path": "scripts/windows/invoke-clean-host-e2e.ps1",
-      "size": 20355,
+      "size": 20869,
       "lane": "UTIL"
     },
     {

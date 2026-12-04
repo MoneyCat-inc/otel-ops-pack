@@ -286,10 +286,15 @@ function Invoke-GateClock {
         }
 
         if (-not $failed) {
+            # A canary-test that exits non-zero ends the run RED, and verify-pipeline does not run (operator's
+            # decision of 2026-12-04). The step does not throw, so the timing JSON keeps the script's own exit code.
+            # canary-test.ps1 has no `exit` statement and catches its own failures to write or send: each is a
+            # [WARN] line there and the script still exits 0. It exits non-zero only on an error it does not catch.
             $r = Run-Step 'canary-test' {
                 & $pwsh -NoProfile -File .\canary-test.ps1
             }
             if ($r.Aborted) { $failed = $true }
+            elseif ($r.ExitCode -ne 0) { $failed = $true }
         }
 
         if (-not $failed) {

@@ -131,6 +131,7 @@ Set-Location $start
         It 'stops after <failing> and is RED' -ForEach @(
             @{ failing = 'install-or-repair-collector'; step = 'install-or-repair-collector'; notRun = @('health-check', 'quick-monitor', 'canary-test', 'verify-pipeline') }
             @{ failing = 'health-check'; step = 'health-check-collector-config'; notRun = @('quick-monitor', 'canary-test', 'verify-pipeline') }
+            @{ failing = 'canary-test'; step = 'canary-test'; notRun = @('verify-pipeline') }
         ) {
             $r = Invoke-Clock -Exit @{ $failing = 5 }
             $r.Result.status | Should -Be 'RED'
@@ -138,6 +139,10 @@ Set-Location $start
             $r.Steps[-1] | Should -Be $step
             ($r.Result.steps | Where-Object { $_.name -eq $step }).exit_code | Should -Not -Be 0
             foreach ($n in $notRun) { $r.Calls | Should -Not -Contain $n }
+        }
+        It 'keeps the exit code of canary-test itself in the record' {
+            $r = Invoke-Clock -Exit @{ 'canary-test' = 5 }
+            ($r.Result.steps | Where-Object { $_.name -eq 'canary-test' }).exit_code | Should -Be 5
         }
         It 'is RED when verify-pipeline fails' {
             $r = Invoke-Clock -Exit @{ 'verify-pipeline' = 7 }
@@ -164,7 +169,7 @@ Set-Location $start
 
     Context 'a step whose exit code is recorded but does not stop the run (the wrapper''s design since #472)' {
         It 'goes on after <failing> exits 3 and records the code' -ForEach @(
-            @{ failing = 'start-signoz' }, @{ failing = 'preflight' }, @{ failing = 'quick-monitor' }, @{ failing = 'canary-test' }
+            @{ failing = 'start-signoz' }, @{ failing = 'preflight' }, @{ failing = 'quick-monitor' }
         ) {
             $r = Invoke-Clock -Exit @{ $failing = 3 }
             $r.Steps | Should -Be $script:AllSteps
