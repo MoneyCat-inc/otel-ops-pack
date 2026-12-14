@@ -7,6 +7,6 @@
 # (ECRR_OSV_SCANNER_VACUOUS_CHECK_20260923.md §3). Nothing in CI installs this file today.
 pytest>=9.2.0
 pytest-cov>=7.1.0
-black>=26.10.1
+black>=26.12.0
 mypy>=2.4.1
-pylint>=4.1.4
+pylint>=4.2.0
