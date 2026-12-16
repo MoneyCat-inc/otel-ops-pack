@@ -7,9 +7,9 @@
 # bosscat-diagnostic.yml's dry-run (Python 3.12); it is kept for operator venvs.
 
 # Testing & Load Generation
-locust>=2.47.0
+locust>=2.48.0
 k6>=1.1.0
 
 # Code Quality
 flake8>=7.5.0
-black>=26.10.1
+black>=26.12.0
