@@ -129,11 +129,37 @@ test('ageFromFilename: YYYYMMDD basename, archived/YYYY/MM path, else null', () 
     source: 'filename',
   });
   assert.deepEqual(ageFromFilename(`${R}archived/2026/06/run-27413707649.md`), {
-    date: new Date(Date.UTC(2026, 5, 1)),
+    date: new Date(Date.UTC(2026, 5, 30)),
     source: 'filename',
   });
   assert.equal(ageFromFilename(`${R}badges/run-17813577604.svg`), null);
   assert.equal(ageFromFilename(`${R}x-20261399.md`), null);
+});
+
+test('ageFromFilename: archived/YYYY/MM counts from the last day of that month', () => {
+  const day = rel => ageFromFilename(`${R}${rel}`).date.toISOString().slice(0, 10);
+  assert.equal(day('archived/2026/12/run-1.md'), '2026-12-31');
+  assert.equal(day('archived/2027/02/run-1.md'), '2027-02-28');
+  assert.equal(day('archived/2028/02/run-1.md'), '2028-02-29');
+  assert.equal(day('archived/2026/06/run-20260615-x.md'), '2026-06-15', 'a full date in the name wins');
+});
+
+test('ageFromFilename: no quarterly run takes a month whose last report is younger than 90 days', () => {
+  const days = (from, to) => (to - from) / (DAY * 1000);
+  for (let quarter = 0; quarter < 16; quarter++) {
+    const run = Date.UTC(2027, 3 * quarter, 1, 6); // the schedule: 06:00 UTC, first day of the quarter
+    const taken = [];
+    for (let back = 1; back <= 6; back++) {
+      const month = new Date(Date.UTC(2027, 3 * quarter - back, 1));
+      const name = month.toISOString().slice(0, 7).replace('-', '/');
+      if (days(ageFromFilename(`${R}archived/${name}/run-1.md`).date.getTime(), run) > 90) {
+        taken.push(back);
+        const monthOver = Date.UTC(2027, 3 * quarter - back + 1, 1);
+        assert.ok(days(monthOver, run) > 90, `${name} at ${new Date(run).toISOString()}`);
+      }
+    }
+    assert.deepEqual(taken, [4, 5, 6], 'the quarter before stays, everything older goes');
+  }
 });
 
 test('unquoteGitPath decodes C-quoted names and passes others through', () => {
