@@ -30,7 +30,7 @@ best practices.
 | **CI/CD Secrets (General)** | Annually | TBD | TBD | Machine operator (`@fubumaki`) |
 | **Personal Access Tokens (PATs)** | 90 days | TBD | TBD | Individual Users |
 | **SSH Keys** | Annually | TBD | TBD | Individual Users |
-| **`EVIDENCE_REPO_TOKEN`** (fine-grained PAT: MoneyCat-inc / `otel-ops-evidence` / Contents R/W) | 90 days | 2026-09-24 (r3) | 2026-12-23 (amber opens ~2026-12-09) | Machine operator (`@fubumaki`) |
+| **`EVIDENCE_REPO_TOKEN`** (fine-grained PAT: MoneyCat-inc / `otel-ops-evidence` / Contents R/W) | 90 days | 2026-12-23 (r4) | 2027-03-23 (amber opens 2027-03-15) | Machine operator (`@fubumaki`) |
 | **`BOSSCAT_TOKEN`** (fine-grained PAT `bosscat-rollup-otel-ops-pack`: `otel-ops-pack` / Contents + Pull requests R/W) | Before expiry | ~2026-08-25 (re-minted after it was found expired) | 2027-08-26 (amber opens ~2027-08-12) | Machine operator (`@fubumaki`) |
 
 **Note (2026-09-25):** `DEPLOY_KEY_PRIVATE`, `DOCKER_USERNAME` and `DOCKER_PASSWORD` are referenced by no workflow, so
