@@ -43,7 +43,9 @@ forever while reporting green.
 
 1. Prefer a **filename / path stamp**:
    - Basename contains `YYYYMMDD` → that calendar day (UTC midnight).
-   - Path matches `.../archived/YYYY/MM/...` → first day of that month (UTC).
+   - Path matches `.../archived/YYYY/MM/...` → last day of that month (UTC midnight).
+     The folder does not say which day; counted from the first, each quarterly run would
+     take one month too early (2026-12, #1021).
 2. Else: the last commit that touched the path (git `%ct`), read for every path in one
    streamed `git log --name-only` pass over the prune root. A per-file
    `git log -1 --format=%ct -- <path>` is only a capped fallback for a path the pass
