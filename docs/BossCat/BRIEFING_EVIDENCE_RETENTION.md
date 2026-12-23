@@ -103,7 +103,7 @@ re-clone. **No second rewrite budget** on the archive in this delivery.
 |-------|------|
 | Prune workflow | `.github/workflows/evidence-retention-prune.yml` |
 | Prune script | `BRAV/SCPT/evidence-retention/prune.mjs` |
-| FG PAT amber | `.github/workflows/evidence-pat-rotation-reminder.yml` (matrix: `EVIDENCE_REPO_TOKEN` expires 2026-12-23 after the r3 rotation of 2026-09-24) |
+| FG PAT amber | `.github/workflows/evidence-pat-rotation-reminder.yml` (matrix: `EVIDENCE_REPO_TOKEN` expires 2027-03-23 after the r4 rotation of 2026-12-23) |
 | Pointer README | `docs/BossCat/run-reports/README.md` |
 
 Shipped code: PR #381. This briefing / pointer / log / ECRR: docs follow-up.
