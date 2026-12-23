@@ -120,8 +120,7 @@
     "playwright": "^1.65.1",
     "prisma": "^7.10.1",
     "tsx": "^4.23.15",
-    "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "wait-on": "^9.5.1"
+    "typescript": "npm:@typescript/typescript6@^6.0.2"
   },
   "packageManager": "pnpm@10.18.1",
   "pnpm": {
