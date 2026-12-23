@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
  * Evidence-repo raw run-report prune.
- * Age: filename/path stamp (YYYYMMDD or archived/YYYY/MM), else the newest
- * commit that touched the path (git %ct). NEVER filesystem mtime
- * (actions/checkout resets it).
+ * Age: filename/path stamp (YYYYMMDD, or the last day of the month in
+ * archived/YYYY/MM), else the newest commit that touched the path (git %ct).
+ * NEVER filesystem mtime (actions/checkout resets it).
  *
  * Git dating is ONE streamed `git log --name-only` pass over the prune root
  * (newest commit first, so the first time a path is listed is its last
@@ -85,7 +85,9 @@ export function ageFromFilename(rel) {
     const y = +mPath[1];
     const mo = +mPath[2];
     if (mo >= 1 && mo <= 12) {
-      return { date: new Date(Date.UTC(y, mo - 1, 1)), source: 'filename' };
+      // Day 0 of the next month: the last day of this one. The folder does not say
+      // which day, and counting from the first removes reports up to a month early.
+      return { date: new Date(Date.UTC(y, mo, 0)), source: 'filename' };
     }
   }
   return null;
