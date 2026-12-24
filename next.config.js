@@ -7,10 +7,16 @@ const nextConfig = {
   // CORE CONFIGURATION
   // =============================================================================
   
+  // The dev server writes no instructions for coding agents: this repository's rules for
+  // agents are the AGENTS.md at its root. agentUpgrade: false also ends Next's own warnings that
+  // the installed version has a security advisory, in the terminal and in its DevTools.
+  agentRules: false,
+
   // Enable experimental features
   experimental: {
     // serverExternalPackages removed for Next.js 15 compatibility
     // Prisma client is now handled automatically
+    agentUpgrade: false,
   },
 
   // Output configuration
