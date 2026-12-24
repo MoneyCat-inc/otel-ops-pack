@@ -416,7 +416,7 @@ jobs:
             const guard = JSON.parse(fs.readFileSync(guardPath, 'utf8'));
             const shortSha = process.env.HEAD_SHA ? process.env.HEAD_SHA.substring(0, 7) : process.env.GITHUB_SHA.substring(0, 7);
             const body = [
-              '@cat ready-for-gate',
+              '`@cat ready-for-gate`',
               '',
               'docs-lane GREEN',
               `schema: ${guard.schema}`,

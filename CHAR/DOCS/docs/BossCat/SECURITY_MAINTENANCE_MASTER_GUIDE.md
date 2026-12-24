@@ -33,7 +33,7 @@ BossCat OEM observability framework. It serves as the **single source of truth**
 | [GitHub App Implementation Guide](GITHUB_APP_IMPLEMENTATION_GUIDE.md) | Configure automated PR commenting | 2025-10-07 |
 | [Dependabot Security Guide](DEPENDABOT_SECURITY_GUIDE.md) | Manage dependency vulnerabilities | 2025-10-07 |
 | [Nightly Dashboard Guide](NIGHTLY_DASHBOARD_GUIDE.md) | Automated dashboard exports | 2025-10-07 |
-| [Credential Rotation Calendar](CREDENTIAL_ROTATION_CALENDAR.md) | Secret rotation schedule | 2026-09-25 |
+| [Credential Rotation Calendar](CREDENTIAL_ROTATION_CALENDAR.md) | Secret rotation schedule | 2026-12-23 |
 | [AGENTS.md](../../AGENTS.md) | BossCat agent hierarchy | Current |
 | [Security Remediation](DEPENDABOT_SECURITY_GUIDE.md) | Security incident procedures | Current |
 
@@ -333,7 +333,7 @@ Write-Host "🔍 Weekly Security Review - $(Get-Date -Format 'yyyy-MM-dd')" -For
 **Months**: January, April, July, October
 
 - [ ] **Credential Rotation**
-  - `EVIDENCE_REPO_TOKEN` (fine-grained PAT, 90 d): rotated 2026-09-24 (r3), expires 2026-12-23, amber ~2026-12-09
+  - `EVIDENCE_REPO_TOKEN` (fine-grained PAT, 90 d): rotated 2026-12-23 (r4), expires 2027-03-23, amber ~2027-03-09
   - `BOSSCAT_TOKEN` (fine-grained PAT): expires 2027-08-26, amber ~2027-08-12
   - Rotate SigNoz API keys
   - Docker registry credentials: not in use (no workflow references them)
