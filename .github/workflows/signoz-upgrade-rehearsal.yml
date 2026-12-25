@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [far]
+        part: [crash, plain]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -31,6 +31,7 @@ jobs:
           #!/usr/bin/env python3
           # Fills a throwaway SigNoz with made-up data and compares it after every run of the upgrade script.
           import copy
+          import hashlib
           import http.server
           import json
           import os
@@ -597,6 +598,19 @@ jobs:
                   say('log', f'{container} {words!r}: {len(hits)}' + (f', last: {hits[-1][:420]}' if hits else ''))
 
 
+          def schema(every=None):
+              # How ClickHouse's tables are defined now. A run that was cut off has to end with the same tables as one that was not.
+              uuid = '[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+              name, definition = (f"replaceRegexpAll({column}, '{uuid}', 'uuid')" for column in ('name', 'create_table_query'))
+              answer = clickhouse(f"SELECT database, {name}, lower(hex(cityHash64({definition}))) FROM system.tables WHERE database LIKE 'signoz%' ORDER BY 1, 2, 3")
+              rows = [line.split('\t') for line in answer.split('\n')]
+              if any(len(row) != 3 for row in rows):
+                  return say('BAD', f'the definitions of the tables: {answer[:300]}')
+              say('note', f'{len(rows)} tables, all definitions together {hashlib.sha256(json.dumps(rows).encode()).hexdigest()[:12]}')
+              for row in rows if every else ():
+                  say('note', f'table {row[0]}.{row[1]} {row[2]}')
+
+
           def machine():
               for name in ('signoz', 'signoz-otel-collector', 'signoz-clickhouse', 'signoz-zookeeper'):
                   state = run('docker', 'inspect', '--format', '{{.Id}} {{.Config.Image}} {{.State.OOMKilled}} {{.RestartCount}} {{.HostConfig.Memory}}', name).split()
@@ -662,6 +676,7 @@ jobs:
               stage(rule_states, admin)
               stage(log_of, 'signoz', ('clickhouse sql is not valid', 'evaluating rule failed', 'migrated rules from v1', 'leaving rule at v1', 'migrating rule as disabled'))
               stage(log_of, 'signoz-otel-collector', ())
+              stage(schema)
               stage(machine)
 
 
@@ -778,7 +793,7 @@ jobs:
               elif what in ('send', 'away', 'bulk'):
                   {'send': lambda batch, n: send(batch, int(n)), 'away': lambda batch, n: away(batch, int(n)), 'bulk': lambda *n: bulk(*map(int, n))}[what](*plain)
               else:
-                  {'wait': wait, 'seed': seed, 'old_start': old_start, 'old_look': old_look, 'register': register, 'tables': tables, 'telemetry': telemetry, 'gate': gate_query, 'machine': machine}[what](*plain)
+                  {'wait': wait, 'seed': seed, 'old_start': old_start, 'old_look': old_look, 'register': register, 'tables': tables, 'telemetry': telemetry, 'schema': schema, 'gate': gate_query, 'machine': machine}[what](*plain)
               sys.exit(1 if bad else 0)
           END_OF_PYTHON
           cat >"$RUNNER_TEMP/part.sh" <<'END_OF_SHELL'
@@ -1102,6 +1117,57 @@ jobs:
             r check 0.156.0 against=snapshot-0.156.0 short
             apply 0.157.2
             r check 0.157.2 against=snapshot-0.157.2 short
+          }
+
+          # power_loss <seconds>: let the migrations work for so long, then kill the script and every container at once. Docker starts anew.
+          power_loss() {
+            local pid
+            head_ "power loss, $1 s into the migrations"
+            : >"$REHEARSAL/cut.txt"
+            setsid pwsh -NoProfile -File scripts/windows/upgrade-signoz-stack.ps1 -Apply >"$REHEARSAL/cut.txt" 2>&1 &
+            pid=$!
+            until docker ps --format '{{.Names}}' | grep -q migrator-run || ! kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+            sleep "$1"
+            docker ps --format '{{.Names}}' | grep -q migrator-run && echo 'ok   the migrator was at work' || problem 'the migrator was not at work'
+            kill -9 -- "-$pid" 2>/dev/null
+            sudo kill -9 $(docker ps -q | xargs docker inspect -f '{{.State.Pid}}')
+            sudo systemctl kill -s KILL docker
+            sleep 3
+            sudo systemctl restart docker
+            tail -2 "$REHEARSAL/cut.txt" | cut -c1-300
+            docker ps -a --format '{{.Names}} {{.Image}} {{.Status}}'
+          }
+
+          crash() {
+            old_stack short
+            local v current=0.138.0 seconds cut
+            for v in $VERSIONS; do
+              case $v in 0.150.0|0.152.0) seconds='1 4 8 12' ;; *) seconds='0.5 1.5' ;; esac
+              for cut in $seconds; do
+                power_loss "$cut"
+                docker compose start || { sleep 120; docker compose start; } || problem 'docker compose start'
+                sleep 60
+                upgrade | tee "$REHEARSAL/plan.txt"
+                grep -qF "  $v with collector" "$REHEARSAL/plan.txt" && echo "ok   the plan still lists $v" || problem "the plan no longer lists $v"
+                r wait "$current"
+                r check "$current" "against=snapshot-$current" short
+              done
+              apply "$v"
+              r check "$v" short
+              current=$v
+            done
+            r schema every
+          }
+
+          # Nothing but the five runs: what the tables look like then is what every other way has to end with.
+          plain() {
+            old_stack short
+            local v
+            for v in $VERSIONS; do
+              apply "$v"
+              r check "$v" short
+            done
+            r schema every
           }
 
           # The PC starts anew between two runs: the containers are stopped, and the script for the sign-in has to bring back the same version.
