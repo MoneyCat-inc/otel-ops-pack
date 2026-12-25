@@ -13,9 +13,10 @@
     SIGNOZ_JWT_SECRET is set in the process environment, compose uses it ahead of .env and
     nothing is written.
 
-    On a host that already runs SigNoz, a new value signs every session out once the signoz
-    container is recreated (docker compose up -d). That is a rotation and the machine
-    operator's call, which is why only the start scripts call this, never the logon task.
+    On a host that runs a SigNoz before 0.143.0, a new value signs every session out once the
+    signoz container is recreated. That is a rotation and the machine operator's call, which is
+    why only scripts that the operator starts call this, never the logon task. From 0.143.0 on
+    SigNoz ignores the value by default, but docker-compose.yml still asks for one.
 .PARAMETER EnvFile
     Path of the .env file. Default: .env in the repository root, next to docker-compose.yml.
 .EXAMPLE
@@ -67,4 +68,4 @@ if ($PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows) {
     & chmod 600 -- $EnvFile
 }
 Write-Host "Generated SIGNOZ_JWT_SECRET into $EnvFile (64 hex characters; value not shown)."
-Write-Host 'If SigNoz was already running, recreate it with: docker compose up -d (existing sessions are signed out).'
+Write-Host 'If SigNoz was already running, recreate it with: pwsh -File start-signoz.ps1 (before SigNoz 0.143.0 this signs every session out).'

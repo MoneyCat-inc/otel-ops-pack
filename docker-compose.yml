@@ -1,6 +1,11 @@
 # SigNoz/OTel Docker Stack - Optimized Configuration
 # Schema migrators start last to ensure proper initialization order
 # Includes graceful handling of optional services and comprehensive health checks
+#
+# The signoz and signoz-otel-collector versions move together, and only along SigNoz's upgrade
+# path (DELT/CONF/signoz-upgrade-path.json). A bare `docker compose up -d` on older SigNoz data
+# skips the stops that SigNoz requires on the way. The start scripts never change the version of
+# existing data; scripts/windows/upgrade-signoz-stack.ps1 does. Fresh installs start here directly.
 
 services:
   # =============================================================================
@@ -80,7 +85,7 @@ services:
   # SIGNOZ CORE SERVICES
   # =============================================================================
   signoz:
-    image: signoz/signoz:v0.138.0
+    image: signoz/signoz:v0.157.2
     container_name: signoz
     restart: always
     depends_on:
@@ -98,7 +103,8 @@ services:
       SIGNOZ_ALERTMANAGER_PROVIDER: signoz
       SIGNOZ_TELEMETRYSTORE_CLICKHOUSE_DSN: tcp://signoz-clickhouse:9000
       SIGNOZ_SQLSTORE_SQLITE_PATH: /var/lib/signoz/signoz.db
-      # Prefer tokenizer secret (v0.112+); keep legacy JWT for rollback compatibility
+      # Ignored since v0.143.0: sessions are opaque tokens unless SIGNOZ_TOKENIZER_PROVIDER is jwt.
+      # Both stay for a rollback below v0.143.0.
       SIGNOZ_TOKENIZER_JWT_SECRET: '${SIGNOZ_JWT_SECRET:?set SIGNOZ_JWT_SECRET in .env}'
       SIGNOZ_JWT_SECRET: '${SIGNOZ_JWT_SECRET:?set SIGNOZ_JWT_SECRET in .env}'
       STORAGE: clickhouse
@@ -130,7 +136,7 @@ services:
   # TELEMETRYSTORE MIGRATOR (v0.113+ — replaces signoz-schema-migrator)
   # =============================================================================
   signoz-telemetrystore-migrator:
-    image: signoz/signoz-otel-collector:v0.144.8
+    image: signoz/signoz-otel-collector:v0.166.0
     container_name: signoz-telemetrystore-migrator
     depends_on:
       signoz-clickhouse:
@@ -169,7 +175,7 @@ services:
   # OBSERVABILITY SERVICES
   # =============================================================================
   signoz-otel-collector:
-    image: signoz/signoz-otel-collector:v0.144.8
+    image: signoz/signoz-otel-collector:v0.166.0
     container_name: signoz-otel-collector
     restart: always
     depends_on:

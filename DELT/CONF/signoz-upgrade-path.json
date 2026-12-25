@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "authority": {
+    "stops": "https://signoz.io/upgrade-path/",
+    "images": "values.yaml of the SigNoz Helm chart release for each version (github.com/SigNoz/charts)"
+  },
+  "read": "2026-12-25",
+  "from": "0.138.0",
+  "fromCollector": "0.144.8",
+  "steps": [
+    {
+      "signoz": "0.143.0",
+      "collector": "0.144.11",
+      "requiredStop": true,
+      "guide": "https://signoz.io/docs/operate/migration/upgrade-0-143/",
+      "before": "",
+      "after": "Sessions are opaque tokens from here on, so everyone signs in again once. SIGNOZ_JWT_SECRET is ignored. AI observability stays off until signoz-collector-config.yaml has the processors signozspanmapper and signozllmpricing; everything else works without them."
+    },
+    {
+      "signoz": "0.150.0",
+      "collector": "0.144.15",
+      "requiredStop": true,
+      "guide": "https://signoz.io/docs/operate/migration/upgrade-0-150/",
+      "before": "This start rewrites every alert rule to the v2alpha1 schema.",
+      "after": "Open Alerts: every rule should still be listed. A rule without a channel used to notify all of them; now it notifies none, so give it one."
+    },
+    {
+      "signoz": "0.152.0",
+      "collector": "0.144.19",
+      "requiredStop": true,
+      "guide": "https://signoz.io/docs/operate/migration/upgrade-0-152/",
+      "before": "",
+      "after": "Open every dashboard that has a ClickHouse SQL panel, so that the server log shows which statements the next stop will refuse."
+    },
+    {
+      "signoz": "0.156.0",
+      "collector": "0.166.0",
+      "requiredStop": true,
+      "guide": "https://signoz.io/docs/operate/migration/upgrade-0-156/",
+      "before": "Search the signoz log for 'clickhouse sql is not valid' and mend those queries: from 0.156.0 they are refused, and an alert rule with one stops notifying. Give a notification channel whose URL redirects its final URL.",
+      "after": "Search the signoz log for 'evaluating rule failed'. The v1, v3 and v4 query endpoints and the v1 channel endpoints now answer 404. Notification channels at loopback, private or link-local addresses still deliver, but can no longer be created, changed or tested unless SigNoz's allow list names the target."
+    },
+    {
+      "signoz": "0.157.2",
+      "collector": "0.166.0",
+      "requiredStop": false,
+      "guide": "",
+      "before": "",
+      "after": "Run the gate: pwsh -File BRAV/SCPT/verify-pipeline.ps1"
+    }
+  ]
+}

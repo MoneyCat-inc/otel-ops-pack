@@ -55,7 +55,9 @@ foreach ($required in @($configFile, $composeFile)) {
     }
 }
 
-# Start Docker stack
+# Start Docker stack (throws when the pinned SigNoz would change the version of existing data)
+Import-Module (Join-Path $repoRoot 'BRAV/SCPT/lib/SignozUpgradePath.psm1') -Force
+Confirm-SignozStart -ComposeFile $composeFile
 Write-Host "[setup] Starting SigNoz Docker stack ($composeFile)..." -ForegroundColor Yellow
 docker compose -f $composeFile up -d
 

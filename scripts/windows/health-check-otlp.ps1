@@ -112,15 +112,10 @@ function Query-SigNozTraces {
     try {
         $resp = Invoke-RestMethod -Method POST -Uri $uri -Headers $headers -Body $payload -TimeoutSec 30
         
-        # Parse count from response
+        # A v5 scalar answer holds the count in data.data.results[0].data[0][0]
         $count = 0
-        if ($resp.data -and $resp.data.result -and $resp.data.result.A) {
-            if ($resp.data.result.A.value) {
-                $count = [int]$resp.data.result.A.value
-            } elseif ($resp.data.result.A.list) {
-                $count = [int]$resp.data.result.A.list.Count
-            }
-        }
+        $results = @($resp.data.data.results)
+        if ($results.Count -gt 0 -and $results[0].data) { $count = [int]$results[0].data[0][0] }
         
         return @{ Success = $true; Count = $count; Response = $resp; StartMs = $start; EndMs = $end; Endpoint = $uri }
     } catch {
@@ -128,17 +123,15 @@ function Query-SigNozTraces {
     }
 }
 
-# Validate ServiceName if using API proof
-if ($UseApiProof) {
-    if (-not $ServiceName) {
-        Write-Error "ServiceName required when using API proof (or set SIGNOZ_SERVICE_NAME)"
-        exit 21
-    }
-    $ApiKey = $env:SIGNOZ_API_KEY
-    if (-not $ApiKey) {
-        Write-Error "SIGNOZ_API_KEY environment variable required for API proof mode"
-        exit 21
-    }
+# Every query needs an API key: SigNoz answers 401 without one
+$ApiKey = $env:SIGNOZ_API_KEY
+if (-not $ApiKey) {
+    Write-CheckLog -Level "ERROR" -Message "SIGNOZ_API_KEY environment variable required"
+    exit 21
+}
+if ($UseApiProof -and -not $ServiceName) {
+    Write-CheckLog -Level "ERROR" -Message "ServiceName required when using API proof (or set SIGNOZ_SERVICE_NAME)"
+    exit 21
 }
 
 Write-CheckLog -Level "INFO" -Message "Starting Collector path verification" -Data @{
@@ -201,54 +194,9 @@ Start-Sleep -Seconds 3
 Write-CheckLog -Level "INFO" -Message "Querying SigNoz for traces"
 
 try {
-    $queryUrl = "$SigNozUrl/api/v3/query_range"
-    $endTime = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    $startTime = $endTime - (15 * 60 * 1000)  # Last 15 minutes
-    
-    $body = @{
-        start = $startTime
-        end = $endTime
-        step = 60
-        variables = @{}
-        compositeQuery = @{
-            queryType = "builder"
-            panelType = "table"
-            builder = @{
-                queryData = @(
-                    @{
-                        dataSource = "traces"
-                        queryName = "A"
-                        aggregateOperator = "count"
-                        aggregateAttribute = @{
-                            key = ""
-                        }
-                        filters = @{
-                            items = @(
-                                @{
-                                    key = @{
-                                        key = "service.name"
-                                        dataType = "string"
-                                        type = "resource"
-                                    }
-                                    op = "="
-                                    value = $ServiceName
-                                }
-                            )
-                            op = "AND"
-                        }
-                    }
-                )
-            }
-        }
-    } | ConvertTo-Json -Depth 10
-    
-    $response = Invoke-RestMethod -Uri $queryUrl -Method Post -Body $body -ContentType "application/json" -TimeoutSec 30
-    
-    $traceCount = 0
-    if ($response.data.result -and $response.data.result.Count -gt 0) {
-        # Extract trace count from response
-        $traceCount = $response.data.result[0].table.rows.Count
-    }
+    $query = Query-SigNozTraces -ServiceName $ServiceName -SigNozBaseUrl $SigNozUrl -ApiKey $ApiKey -LookbackMinutes 15
+    if (-not $query.Success) { throw $query.Error }
+    $traceCount = $query.Count
     
     Write-CheckLog -Level "INFO" -Message "SigNoz query complete" -Data @{
         service = $ServiceName
@@ -259,7 +207,7 @@ try {
     if ($traceCount -eq 0) {
         Write-CheckLog -Level "ERROR" -Message "No traces found in SigNoz for service" -Data @{
             service = $ServiceName
-            query_url = $queryUrl
+            query_url = $query.Endpoint
         }
         exit 1  # AMBER - service might be working but not routing through Collector
     }
