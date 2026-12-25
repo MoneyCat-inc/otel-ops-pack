@@ -1,6 +1,6 @@
 {
   "source": "scripts/regenerate-scripts-registry.ps1",
-  "total": 171,
+  "total": 172,
   "scripts": [
     {
       "name": "analyze-sqlite.ps1",
@@ -935,7 +935,7 @@
     {
       "name": "ensure-signoz-stack.ps1",
       "path": "scripts/windows/ensure-signoz-stack.ps1",
-      "size": 4670,
+      "size": 5322,
       "lane": "UTIL"
     },
     {
@@ -947,7 +947,7 @@
     {
       "name": "health-check-otlp.ps1",
       "path": "scripts/windows/health-check-otlp.ps1",
-      "size": 12478,
+      "size": 10831,
       "lane": "UTIL"
     },
     {
@@ -1003,6 +1003,12 @@
       "path": "scripts/windows/test-otlp-e2e.ps1",
       "size": 7440,
       "lane": "SSOT"
+    },
+    {
+      "name": "upgrade-signoz-stack.ps1",
+      "path": "scripts/windows/upgrade-signoz-stack.ps1",
+      "size": 16849,
+      "lane": "UTIL"
     },
     {
       "name": "verify-collector-traces.ps1",
