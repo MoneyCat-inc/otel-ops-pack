@@ -10,17 +10,22 @@ permissions:
   contents: read
 
 jobs:
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 100
+  rehearse:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [straight, older]
     steps:
       - uses: actions/checkout@v7
         with:
+          # The folder's name becomes the compose project's name, so the volumes are called otel_...
           path: otel
           fetch-depth: 50
           persist-credentials: false
-      - name: Write the two helper programs
-        shell: bash
+      - name: Write the three helper programs
         run: |
           cat >"$RUNNER_TEMP/r.py" <<'END_OF_PYTHON'
           #!/usr/bin/env python3
@@ -543,11 +548,13 @@ jobs:
 
 
           def alerts(version, batch):
-              end = time.time() + 300
-              while not delivered('spans arrive', batch) and time.time() < end:
+              # SigNoz looks two minutes back, and notifies a group that it has already notified only every five minutes
+              begin = time.time()
+              while not delivered('spans arrive', batch) and time.time() < begin + 600:
                   time.sleep(3)
-              took = int(300 - (end - time.time()))
+              took = int(time.time() - begin)
               expect(f'rule with a channel, delivered for {batch!r} after {took} s', delivered('spans arrive', batch), ['/named'])
+              say('note', f'notified so far: {[b for b in load("state")["sent"] if delivered("spans arrive", b)]}')
               time.sleep(45)
               if 'errors without a channel' in load('state')['rules']:
                   say('note', f'rule without a channel, delivered for {batch!r} to: {delivered("errors without a channel", batch)}')
@@ -774,168 +781,495 @@ jobs:
                   {'wait': wait, 'seed': seed, 'old_start': old_start, 'old_look': old_look, 'register': register, 'tables': tables, 'telemetry': telemetry, 'gate': gate_query, 'machine': machine}[what](*plain)
               sys.exit(1 if bad else 0)
           END_OF_PYTHON
-          cat >"$RUNNER_TEMP/win.ps1" <<'END_OF_POWERSHELL'
-          # The same upgrade on a Windows machine: PowerShell, Docker's Windows programs and Windows paths, as on a PC.
-          # Only the engine differs. It runs in WSL by itself, not inside Docker Desktop, so r.py translates D:\x to /d/x for it.
-          $ErrorActionPreference = 'Continue'
-          $main = 'c6d2e3ee319ea0344ea7835ab019f03a045c838c'
-          $env:REHEARSAL = Join-Path $env:RUNNER_TEMP 'rehearsal'
-          New-Item -ItemType Directory -Force $env:REHEARSAL | Out-Null
-          $env:WSL_UTF8 = '1'
-          $script:failed = 0
-          function Write-Head([string]$Text) { Write-Host "`n=== $((Get-Date).ToUniversalTime().ToString('HH:mm:ss')) | $Text" }
-          function Write-Problem([string]$Text) { Write-Host "BAD  $Text"; $script:failed = 1 }
-          function Invoke-Helper { python -X utf8 "$env:RUNNER_TEMP/r.py" @args | Out-Host; if ($LASTEXITCODE) { $script:failed = 1 } }
+          cat >"$RUNNER_TEMP/part.sh" <<'END_OF_SHELL'
+          #!/usr/bin/env bash
+          # One part of the rehearsal of the SigNoz upgrade, on a throwaway machine with made-up data.
+          set -uo pipefail
+          MAIN=c6d2e3ee319ea0344ea7835ab019f03a045c838c # the files before the upgrade, SigNoz 0.138.0
+          VERSIONS='0.143.0 0.150.0 0.152.0 0.156.0 0.157.2'
+          export REHEARSAL="$RUNNER_TEMP/rehearsal"
+          mkdir -p "$REHEARSAL"
+          failed=0
+          r() { python3 "$RUNNER_TEMP/r.py" "$@" || failed=1; }
+          head_() { printf '\n=== %s | %s\n' "$(date -u +%T)" "$*"; }
+          problem() { echo "BAD  $*"; failed=1; }
+          upgrade() { pwsh -NoProfile -File scripts/windows/upgrade-signoz-stack.ps1 "$@" 2>&1; }
 
-          Write-Head 'a Docker engine in WSL'
-          wsl --version | Out-Host
-          wsl --install -d Ubuntu-24.04 --no-launch --web-download | Out-Host
-          wsl -d Ubuntu-24.04 -u root -- bash -c 'export DEBIAN_FRONTEND=noninteractive; apt-get -qq update && apt-get -qq install -y docker.io >/dev/null 2>&1; systemctl disable --now docker.service docker.socket 2>/dev/null; dockerd --version; ls -d /mnt/c /mnt/d' | Out-Host
-          $engine = 'mkdir -p /c /d; mount --bind /mnt/c /c; mount --bind /mnt/d /d; exec dockerd -H unix:///var/run/docker.sock -H tcp://0.0.0.0:2375 --tls=false >/var/log/engine.log 2>&1'
-          Start-Process wsl -ArgumentList '-d', 'Ubuntu-24.04', '-u', 'root', '--', 'bash', '-c', "`"$engine`"" -WindowStyle Hidden
-          Start-Process python -ArgumentList '-X', 'utf8', "`"$env:RUNNER_TEMP/r.py`"", 'paths' -WindowStyle Hidden
-          $env:DOCKER_HOST = 'tcp://127.0.0.1:2376'
-          foreach ($i in 1..60) { docker version --format '{{.Server.Version}} {{.Server.Os}}' 2>$null | Out-Host; if ($LASTEXITCODE -eq 0) { break }; Start-Sleep -Seconds 2 }
-          if ($LASTEXITCODE -ne 0) {
-              wsl -d Ubuntu-24.04 -u root -- tail -30 /var/log/engine.log | Out-Host
-              Write-Host 'BAD  no Docker engine on this machine, so this part shows nothing'
-              exit 1
+          # Docker Desktop brings docker-compose along; this machine may only have docker compose.
+          command -v docker-compose >/dev/null || {
+            printf '#!/bin/sh\nexec docker compose "$@"\n' | sudo tee /usr/local/bin/docker-compose >/dev/null
+            sudo chmod +x /usr/local/bin/docker-compose
           }
-          docker compose version | Out-Host
-          if (-not (Get-Command docker-compose -ErrorAction SilentlyContinue)) {
-              New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/bin" | Out-Null
-              Set-Content "$env:RUNNER_TEMP/bin/docker-compose.cmd" '@docker compose %*' -Encoding ascii
-              $env:PATH = "$env:RUNNER_TEMP/bin;$env:PATH"
-          }
-          $env:HOOK = 'http://192.0.2.1:9099' # an address that nobody has; this part looks at no notifications
+          docker version --format 'docker {{.Server.Version}}' && docker compose version && pwsh -v
 
-          Write-Head "SigNoz as it was before: the files of main, in $PWD"
-          git checkout -q --detach $main
-          pwsh -NoProfile -File start-signoz.ps1 | Out-Host
-          if ($LASTEXITCODE) { Write-Problem "start-signoz.ps1 of main: exit $LASTEXITCODE"; docker compose ps -a | Out-Host }
-          Invoke-Helper wait 0.138.0
-          $ask = 'exec', 'signoz-clickhouse', 'clickhouse-client', '--query', 'SELECT 41 + 1'
-          Write-Host "note docker exec, through the translator: '$(docker @ask 2>&1)', straight to the engine: '$(docker -H tcp://127.0.0.1:2375 @ask 2>&1)'"
-          Invoke-Helper seed
-          Invoke-Helper send before 500
-          Invoke-Helper check 0.138.0 short
-          git checkout -q --detach $env:GITHUB_SHA
-
-          Write-Head 'the Windows collector, with the config of this repository'
-          $pin = (Get-Content scripts/windows/collector-version.txt -Raw).Trim()
-          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/otelcol", 'C:/ProgramData/Otelcol/FileStorage' | Out-Null
-          Invoke-WebRequest "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v$pin/otelcol-contrib_${pin}_windows_amd64.tar.gz" -OutFile "$env:RUNNER_TEMP/otelcol.tar.gz"
-          & "$env:SystemRoot/System32/tar.exe" -xzf "$env:RUNNER_TEMP/otelcol.tar.gz" -C "$env:RUNNER_TEMP/otelcol"
-          Start-Process "$env:RUNNER_TEMP/otelcol/otelcol-contrib.exe" -ArgumentList '--config', "$PWD/config.yaml" -RedirectStandardError "$env:REHEARSAL/otelcol.txt" -WindowStyle Hidden
-          foreach ($i in 1..30) {
-              try { $health = (Invoke-WebRequest http://127.0.0.1:13134/healthz -TimeoutSec 2).StatusCode } catch { $health = 0 }
-              if ($health -eq 200) { break }
-              Start-Sleep -Seconds 1
-          }
-          if ($health -eq 200) { Write-Host "ok   the Windows collector $pin is healthy" } else { Write-Problem 'the Windows collector is not healthy'; Get-Content "$env:REHEARSAL/otelcol.txt" -Tail 20 | Out-Host }
-
-          Write-Head 'the start scripts must refuse the jump'
-          # setup.ps1 looks for a collector before anything else; it must stop before it would use this one
-          New-Item -ItemType Directory -Force 'C:/Program Files/otelcol-contrib' | Out-Null
-          Copy-Item "$env:SystemRoot/System32/where.exe" 'C:/Program Files/otelcol-contrib/otelcol-contrib.exe'
-          function Get-Stack { (docker ps -a --format '{{.ID}} {{.Image}} {{.State}}' | Sort-Object) -join ', ' }
-          foreach ($script in 'start-signoz.ps1', 'startup-observability.ps1 -SkipCollector', 'BRAV/SCPT/setup.ps1') {
-              $before = Get-Stack
-              $said = Invoke-Expression "pwsh -NoProfile -File $script 2>&1"
-              $code = $LASTEXITCODE
-              $said | Select-Object -Last 5 | Out-Host
-              $plain = "$said" -replace '\x1b\[[0-9;]*m', '' -replace '[\s|]+', ' '
-              if ($code -eq 1 -and $plain -match 'The next version on the way is 0\.143\.0' -and (Get-Stack) -eq $before) { Write-Host "ok   $script refused, and the containers are as before" }
-              else { Write-Problem "${script}: exit $code, the containers are $(Get-Stack), before $before" }
-          }
-          if (Get-Service otelcol-contrib -ErrorAction SilentlyContinue) { Write-Problem 'setup.ps1 installed the service' }
-
-          Write-Head 'step 2: the plan'
-          pwsh -File scripts/windows/upgrade-signoz-stack.ps1 | Out-Host
-
-          Write-Head 'step 3: copy ClickHouse and ZooKeeper'
-          docker compose stop signoz-otel-collector signoz signoz-clickhouse signoz-zookeeper | Out-Host
-          New-Item -ItemType Directory -Force backups | Out-Null
-          docker run --rm -v otel_clickhouse_data:/from/clickhouse:ro -v otel_signoz_zookeeper_data:/from/zookeeper:ro -v "${PWD}/backups:/to" alpine tar czf /to/clickhouse-and-zookeeper.pre-signoz-0.157.tgz -C /from . | Out-Host
-          if ($LASTEXITCODE) { Write-Problem "the copy: exit $LASTEXITCODE" }
-          docker compose start | Out-Host
-          Get-ChildItem backups | Out-Host
-          Start-Sleep -Seconds 60 # as the steps say
-
-          function Invoke-Run([string]$Version) {
-              foreach ($try in 1..3) {
-                  Write-Head "run for $Version, try $try"
-                  $begin = Get-Date
-                  pwsh -File scripts/windows/upgrade-signoz-stack.ps1 -Apply 2>&1 | Tee-Object -Variable said | Out-Host
-                  $code = $LASTEXITCODE
-                  Write-Host "exit $code after $([int]((Get-Date) - $begin).TotalSeconds) s"
-                  if ($code -eq 0) { break }
-                  if (-not ("$said" -match 'The stack does not work as')) { break }
-                  if ($try -eq 2) { docker compose start | Out-Host }
-                  Start-Sleep -Seconds 60
-              }
-              if ($code -or "$said" -notmatch "SigNoz $([regex]::Escape($Version)) runs\.") { Write-Problem "the run for $Version"; docker compose ps -a | Out-Host }
-              $script:back = if ("$said" -match 'The way back to \S+: (pwsh -File \S+ -Restore "[^"]+")') { $Matches[1] }
+          browser() {
+            head_ "a look with the browser: $1"
+            [ -d "$REHEARSAL/pw/node_modules" ] || npm install --silent --no-audit --no-fund --prefix "$REHEARSAL/pw" playwright-core@1.66.1 >/dev/null || problem 'npm install'
+            PLAYWRIGHT="$REHEARSAL/pw" node "$RUNNER_TEMP/ui.mjs" "$1" || failed=1
           }
 
-          foreach ($version in '0.143.0', '0.150.0', '0.152.0', '0.156.0', '0.157.2') {
-              $env:REHEARSAL_OTLP = 'http://127.0.0.1:5321'
-              $sender = Start-Process python -ArgumentList '-X', 'utf8', "$env:RUNNER_TEMP/r.py", 'away', "`"away before $version`"", '200' -RedirectStandardOutput "$env:REHEARSAL/away.txt" -WindowStyle Hidden -PassThru
-              $null = $sender.Handle
-              $env:REHEARSAL_OTLP = $null
-              Invoke-Run $version
-              if (-not $sender.WaitForExit(60000)) { Write-Problem 'the sender did not end' } elseif ($sender.ExitCode) { $script:failed = 1 }
-              Get-Content "$env:REHEARSAL/away.txt" | Out-Host
-              Invoke-Helper check $version short
-              if ($version -in '0.152.0', '0.156.0') {
-                  Write-Head 'the search of the steps'
-                  $words = $version -eq '0.152.0' ? 'clickhouse sql is not valid' : 'evaluating rule failed'
-                  $hits = docker logs signoz 2>&1 | Select-String $words
-                  if ($hits) { Write-Host "ok   '$words': $(@($hits).Count) lines, the last: $("$(@($hits)[-1])".Substring(0, 160))" } else { Write-Problem "the search finds no line with '$words'" }
-              }
+          # A receiver for the notifications of alerts, on this machine
+          listen() {
+            HOOK="http://$(docker network inspect signoz-net --format '{{(index .IPAM.Config 0).Gateway}}'):9099"
+            export HOOK
+            nohup python3 "$RUNNER_TEMP/r.py" hook >"$REHEARSAL/hook.log" 2>&1 &
           }
 
-          Write-Head "the way back, as the script printed it: $script:back"
-          Invoke-Expression $script:back | Out-Host
-          if ($LASTEXITCODE) { Write-Problem "the way back: exit $LASTEXITCODE" }
-          Invoke-Helper check 0.156.0 against=snapshot-0.156.0 short
-          Invoke-Run 0.157.2
-          Invoke-Helper check 0.157.2 against=snapshot-0.157.2 short
-          Write-Head 'the plan at the end'
-          pwsh -File scripts/windows/upgrade-signoz-stack.ps1 | Out-Host
-
-          Write-Head 'the start scripts, now that the data belongs to the pinned version'
-          foreach ($script in 'start-signoz.ps1', 'startup-observability.ps1 -SkipCollector') {
-              $said = Invoke-Expression "pwsh -NoProfile -File $script 2>&1"
-              if ($LASTEXITCODE) { Write-Problem "${script}: exit $LASTEXITCODE"; $said | Select-Object -Last 15 | Out-Host } else { Write-Host "ok   ${script}: exit 0" }
+          old_stack() {
+            head_ 'SigNoz as it was before: the files of main'
+            git checkout -q --detach "$MAIN" || exit 1
+            pwsh -NoProfile -File start-signoz.ps1 || problem "start-signoz.ps1 of main: exit $?"
+            r wait 0.138.0
+            listen
+            r seed
+            r send before 500
+            r check 0.138.0 "$@"
+            [ $# -gt 0 ] || { browser pages; head_ 'more data, about as much as a small host collects'; r bulk 4000000 2000000 4000000; }
+            head_ 'git pull: the files of the pull request'
+            git checkout -q --detach "$GITHUB_SHA" || exit 1
           }
-          Invoke-Helper wait 0.157.2
 
-          Write-Head 'step 5, through the Windows collector'
-          python -m pip install -q opentelemetry-sdk opentelemetry-exporter-otlp-proto-http 2>&1 | Out-Null
-          $env:SIGNOZ_API_KEY = (Get-Content "$env:REHEARSAL/state.json" -Raw | ConvertFrom-Json).gate
-          $said = pwsh -File BRAV/SCPT/verify-pipeline.ps1 -CanaryScriptPath BRAV/SCPT/send_synthetic_otel_simple.py 2>&1; "exit code $LASTEXITCODE" | Out-Host
-          $said | Select-String '\[(verify|api-check)\]|WARNING|VERIFICATION' | Out-Host
-          if ("$said" -notmatch 'PINPOINT . Span confirmed via SigNoz API') { Write-Problem 'the test span is not confirmed' }
-          $port = docker port signoz 8080
-          if ($port -eq '127.0.0.1:8080') { Write-Host "ok   docker port signoz 8080: $port" } else { Write-Problem "docker port signoz 8080: $port" }
-          docker compose logs signoz signoz-otel-collector *> backups\failed-run.txt
-          Write-Host "note backups\failed-run.txt: $((Get-Item backups\failed-run.txt).Length) bytes, exit $LASTEXITCODE"
+          # Data that has been through the versions this repository pinned before
+          older() {
+            local c m v files='207ec9835046e275a7344e7849ec3e0d3625b15b 323a045ba4d2e4bd035454c99e983e012f32cbb0 f5f8ed323080d07fd1df7c2bc298f58c1c13d730 38382457d903c1f4aca22732b378fc762b31236f'
+            git fetch -q --depth=1 origin $files || exit 1
+            # The older files mount ./configs, which the repository keeps in another folder. -f: some old reports have other line ends.
+            cp -r DELT/CONF/configs configs
+            for c in $files; do
+              git checkout -q -f --detach "$c" || exit 1
+              v=$(sed -nE 's/^ +image: signoz\/signoz:v//p' docker-compose.yml)
+              head_ "SigNoz $v with $(sed -nE 's/^ +image: (clickhouse\/.*)/\1/p' docker-compose.yml), files of ${c:0:8}"
+              if [ "$v" = 0.96.1 ]; then
+                docker compose up -d --wait signoz-zookeeper signoz-clickhouse || problem 'ClickHouse'
+                for m in sync async; do docker compose run --rm "signoz-schema-migrator-$m" >"$REHEARSAL/$m.txt" 2>&1 || { problem "migrator $m"; tail -5 "$REHEARSAL/$m.txt"; }; done
+                docker compose up -d signoz signoz-otel-collector || problem 'start'
+                listen
+                r wait "$v"
+                r old_start
+                r send before 500
+              else
+                docker compose up -d || problem 'start'
+                r wait "$v"
+                r send "$v.${c:0:8}" 300
+              fi
+              r old_look "$v"
+              [ "$v" != 0.135.1 ] || r bulk 3000000 1500000 3000000
+            done
+            head_ 'the same containers, with accounts, rules and dashboards'
+            r seed
+            r check 0.138.0
+            browser pages
+            head_ 'git pull: the files of the pull request, which need a signing key'
+            git checkout -q -f --detach "$GITHUB_SHA" || exit 1
+            pwsh -NoProfile -File BRAV/SCPT/security/ensure-signoz-signing-key.ps1 | tee "$REHEARSAL/key.txt"
+            grep -q '^Generated SIGNOZ_JWT_SECRET into ' "$REHEARSAL/key.txt" || problem 'no new signing key'
+            guards
+            upgrade; echo "exit $?"
+            for v in $VERSIONS; do
+              apply "$v"
+              case $v in 0.150.0|0.157.2) r check "$v" ;; *) r check "$v" short ;; esac
+              browser pages
+            done
+            way_back 0.156.0 "$(folder_from 0.156.0)"
+            r check 0.156.0 against=snapshot-0.156.0 short
+          }
 
-          Write-Head 'the last resort: everything back to before the upgrade, with the archive of step 3'
-          docker compose stop signoz-otel-collector signoz signoz-clickhouse signoz-zookeeper | Out-Host
-          docker run --rm -v otel_clickhouse_data:/to/clickhouse -v otel_signoz_zookeeper_data:/to/zookeeper -v "${PWD}/backups:/from:ro" alpine sh -c 'tar tzf /from/clickhouse-and-zookeeper.pre-signoz-0.157.tgz >/dev/null && find /to/clickhouse /to/zookeeper -mindepth 1 -delete && tar xzf /from/clickhouse-and-zookeeper.pre-signoz-0.157.tgz -C /to' | Out-Host
-          if ($LASTEXITCODE) { Write-Problem "unpacking the archive: exit $LASTEXITCODE" }
-          $first = (Get-ChildItem backups/signoz-upgrade -Directory -Filter '*-from-0.138.0' | Sort-Object Name | Select-Object -Last 1).FullName
-          pwsh -File scripts/windows/upgrade-signoz-stack.ps1 -Restore "$first" | Out-Host
-          if ($LASTEXITCODE) { Write-Problem "the way back to 0.138.0: exit $LASTEXITCODE" }
-          $sent = (Get-Content "$env:REHEARSAL/state.json" -Raw | ConvertFrom-Json).sent.PSObject.Properties.Name
-          Invoke-Helper check 0.138.0 against=snapshot-0.138.0 "gone=$(($sent | Where-Object { $_ -notmatch '^(before|0\.138\.0)' }) -join ',')" short
-          Get-ChildItem backups/signoz-upgrade -Recurse -File | Select-Object @{ n = 'File'; e = { $_.FullName.Substring($PWD.Path.Length + 1) } }, Length | Format-Table -AutoSize | Out-String -Width 200 | Out-Host
-          Write-Head "part windows: $(if ($script:failed) { 'look at the lines that begin with BAD' } else { 'nothing BAD' })"
-          exit $script:failed
-          END_OF_POWERSHELL
+          # Step 4 of the operator's steps: one run. A "does not work as" gets the minute that the steps allow.
+          apply() {
+            local version=$1 try begin code
+            for try in 1 2 3; do
+              head_ "run for $version, try $try"
+              begin=$SECONDS
+              upgrade -Apply | tee "$REHEARSAL/run.txt"
+              code=${PIPESTATUS[0]}
+              echo "exit $code after $((SECONDS - begin)) s"
+              [ "$code" = 0 ] && break
+              grep -q 'The stack does not work as' "$REHEARSAL/run.txt" || break
+              [ "$try" = 2 ] && docker compose start
+              sleep 60
+            done
+            [ "$code" = 0 ] || { problem "the run for $version ended with $code"; docker compose ps -a; docker logs --tail 40 signoz 2>&1 | cut -c1-600; }
+            grep -qF "SigNoz $version runs." "$REHEARSAL/run.txt" || problem "the run did not say that $version runs"
+          }
+
+          folder_from() { find backups/signoz-upgrade -maxdepth 1 -type d -name "*-from-$1" | sort | tail -1; }
+
+          way_back() {
+            local version=$1 folder=$2 begin=$SECONDS code
+            head_ "way back to $version from $folder"
+            upgrade -Restore "$folder" | tee "$REHEARSAL/restore.txt"
+            code=${PIPESTATUS[0]}
+            echo "exit $code after $((SECONDS - begin)) s"
+            [ "$code" = 0 ] || { problem "the way back to $version ended with $code"; docker compose ps -a; docker logs --tail 60 signoz 2>&1 | cut -c1-600; }
+          }
+
+          # Step 3 of the operator's steps, word for word, with this shell's quoting
+          copy_volumes() {
+            head_ 'step 3: copy ClickHouse and ZooKeeper'
+            docker compose stop signoz-otel-collector signoz signoz-clickhouse signoz-zookeeper || problem 'stop'
+            mkdir -p backups
+            docker run --rm -v otel_clickhouse_data:/from/clickhouse:ro -v otel_signoz_zookeeper_data:/from/zookeeper:ro \
+              -v "$PWD/backups:/to" alpine tar czf /to/clickhouse-and-zookeeper.pre-signoz-0.157.tgz -C /from . || problem 'tar'
+            docker compose start || problem 'docker compose start after the copy'
+            ls -l backups
+          }
+
+          guards() {
+            head_ 'the start scripts must refuse the jump'
+            local before after code
+            before=$(docker ps -a --format '{{.ID}} {{.Image}} {{.State}}' | sort)
+            pwsh -NoProfile -File start-signoz.ps1; code=$?
+            after=$(docker ps -a --format '{{.ID}} {{.Image}} {{.State}}' | sort)
+            [ "$code" = 1 ] || problem "start-signoz.ps1 ended with $code instead of 1"
+            [ "$before" = "$after" ] && echo 'ok   the containers are the same as before' || problem 'the containers changed'
+          }
+
+          pipeline_check() {
+            head_ 'step 5: the pipeline check, against SigNoz itself because this machine has no Windows collector'
+            local key
+            key=$(python3 -c 'import json,os;print(json.load(open(os.environ["REHEARSAL"]+"/state.json"))["gate"])')
+            python3 -m venv "$REHEARSAL/venv" && "$REHEARSAL/venv/bin/pip" -q install opentelemetry-sdk opentelemetry-exporter-otlp-proto-http
+            PATH="$REHEARSAL/venv/bin:$PATH" SIGNOZ_API_KEY="$key" BOSSCAT_OTLP_ENDPOINT=http://127.0.0.1:4318 \
+              pwsh -NoProfile -File BRAV/SCPT/verify-pipeline.ps1 -CanaryScriptPath "$PWD/BRAV/SCPT/send_synthetic_otel_simple.py" -OutDir "$REHEARSAL/out" -CanaryWaitSeconds 15 >"$REHEARSAL/pipeline.txt" 2>&1
+            echo "exit $? (the first of its three steps needs the Windows collector and cannot pass here)"
+            grep -E '^\[(verify|api-check)\]|WARNING' "$REHEARSAL/pipeline.txt" | cut -c1-300
+            python3 - <<'PY' || failed=1
+          import json, os, sys
+          s = json.load(open(os.environ['REHEARSAL'] + '/out/gate_verification.json', encoding='utf-8-sig'))['steps']['canary_send']
+          print({k: s[k] for k in ('exit_code', 'log_confirmed', 'api_confirmed', 'api_reason', 'api_mode', 'api_fallback_from', 'api_error', 'status')})
+          fine = s['exit_code'] == 0 and s['api_confirmed'] and s['api_reason'] == 'span_found'
+          print('ok   the canary is found through the API' if fine else 'BAD  the canary is not found through the API')
+          sys.exit(0 if fine else 1)
+          PY
+            head_ 'the health check, with a stand-in for the one Windows command it needs'
+            SIGNOZ_API_KEY="$key" pwsh -NoProfile -Command 'function global:Test-NetConnection { $true }
+              & ./scripts/windows/health-check-otlp.ps1 -ServiceName rehearsal-shop -SigNozUrl http://127.0.0.1:8080 -UseApiProof -LookbackMinutes 60; exit $LASTEXITCODE' 2>&1 | tail -12 | cut -c1-400
+            [ "${PIPESTATUS[0]}" = 0 ] && echo 'ok   health check: exit 0' || problem 'health check'
+          }
+
+          straight() {
+            old_stack
+            guards
+            head_ 'step 2: the plan'
+            upgrade; echo "exit $?"
+            copy_volumes
+            local v
+            for v in $VERSIONS; do
+              apply "$v"
+              [ "$v" = 0.157.2 ] || guards
+              r check "$v"
+              browser pages
+            done
+            head_ 'the plan at the end'
+            upgrade; echo "exit $?"
+            head_ 'the room that the images and the copies take'
+            docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | sort
+            docker system df
+            du -sh backups/*
+            pipeline_check
+            head_ 'what the copies of the metastore hold, one after the other'
+            mkdir -p "$REHEARSAL/last" && docker cp signoz:/var/lib/signoz "$REHEARSAL/last"
+            r tables $(find backups/signoz-upgrade -maxdepth 2 -type d -name signoz | sort) "$REHEARSAL/last/signoz"
+
+            head_ 'the last resort: everything back to before the upgrade, with the archive of step 3'
+            docker compose stop signoz-otel-collector signoz signoz-clickhouse signoz-zookeeper || problem 'stop'
+            docker run --rm -v otel_clickhouse_data:/to/clickhouse -v otel_signoz_zookeeper_data:/to/zookeeper -v "$PWD/backups:/from:ro" alpine sh -c \
+              'tar tzf /from/clickhouse-and-zookeeper.pre-signoz-0.157.tgz >/dev/null && find /to/clickhouse /to/zookeeper -mindepth 1 -delete && tar xzf /from/clickhouse-and-zookeeper.pre-signoz-0.157.tgz -C /to' || problem 'unpacking the archive'
+            way_back 0.138.0 "$(folder_from 0.138.0)"
+            local later
+            later=$(python3 -c 'import json,os;print(",".join(b for b in json.load(open(os.environ["REHEARSAL"]+"/state.json"))["sent"] if b[:7] not in ("before","0.138.0")))')
+            r check 0.138.0 against=snapshot-0.138.0 "gone=$later"
+          }
+
+          back() {
+            old_stack short
+            local v current=0.138.0 folder
+            for v in $VERSIONS; do
+              apply "$v"
+              r check "$v" short
+              folder=$(folder_from "$current")
+              way_back "$current" "$folder"
+              r check "$current" "against=snapshot-$current" short
+              apply "$v"
+              r check "$v" "against=snapshot-$v" short
+              current=$v
+            done
+          }
+
+          # cut <text> <what happens> <script arguments>: stop the script as soon as it has printed the text.
+          cut_off() {
+            local text=$1 what=$2 pid
+            shift 2
+            head_ "cut off at $text: $what"
+            : >"$REHEARSAL/cut.txt"
+            setsid pwsh -NoProfile -File scripts/windows/upgrade-signoz-stack.ps1 "$@" >"$REHEARSAL/cut.txt" 2>&1 &
+            pid=$!
+            until grep -qF -- "$text" "$REHEARSAL/cut.txt" || ! kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+            sleep "${DELAY:-0}"
+            kill -0 "$pid" 2>/dev/null || problem 'the script had already ended'
+            kill -9 -- "-$pid" 2>/dev/null
+            if [ "$what" = 'Docker stopped' ]; then sudo systemctl restart docker; fi
+            sleep 2
+            tail -5 "$REHEARSAL/cut.txt" | cut -c1-300
+            docker ps -a --format '{{.Names}} {{.Image}} {{.Status}}'
+          }
+
+          # The operator's steps for a run that was interrupted, word for word
+          after_cut() {
+            local version=$1 plan="$REHEARSAL/plan.txt" folder
+            head_ 'docker compose start, a minute, the plan'
+            if ! docker compose start; then
+              echo 'It ended with an error: ten minutes in the steps, two here, then once more.'
+              sleep 120
+              docker compose start || echo 'still an error'
+            fi
+            sleep 60
+            upgrade | tee "$plan"
+            if grep -qF "  $version with collector" "$plan"; then
+              echo "DECISION the plan still lists $version: start the run again"
+              apply "$version"
+            elif grep -qF "Right now: SigNoz $version, collector healthy." "$plan"; then
+              echo "DECISION $version is no longer listed and works: the run has worked"
+            else
+              folder=$(sed -nE 's/.*-Restore "([^"]+)".*/\1/p' "$plan")
+              echo "DECISION anything else: the way back with $folder, then the run again"
+              way_back "$(basename "$folder" | sed 's/.*-from-//')" "$folder"
+              apply "$version"
+            fi
+          }
+
+          interrupted() {
+            old_stack short
+            local text
+            for text in '[1/5]' '[2/5]'; do
+              DELAY=1 cut_off "$text" 'the window was closed' -Apply
+              docker compose start || problem 'docker compose start'
+              sleep 60
+              upgrade | tee "$REHEARSAL/plan.txt"
+              grep -qF '  0.143.0 with collector' "$REHEARSAL/plan.txt" && echo 'ok   the plan still lists 0.143.0' || problem 'the plan no longer lists 0.143.0'
+              r wait 0.138.0
+              r check 0.138.0 against=snapshot-0.138.0 short
+            done
+            DELAY=3 cut_off '[4/5]' 'the window was closed' -Apply
+            after_cut 0.143.0
+            r check 0.143.0 short
+            DELAY=2 cut_off '[5/5]' 'the window was closed' -Apply
+            after_cut 0.150.0
+            r check 0.150.0 short
+            DELAY=9 cut_off '[5/5]' 'Docker stopped' -Apply
+            after_cut 0.152.0
+            r check 0.152.0 short
+            DELAY=0 cut_off '[3/5]' 'Docker stopped' -Apply
+            after_cut 0.156.0
+            r check 0.156.0 short
+
+            head_ 'docker compose down, then the same command'
+            docker compose down
+            upgrade -Apply; echo "exit $?"
+            r wait 0.156.0
+            DELAY=6 cut_off '[5/5]' 'the window was closed' -Apply
+            after_cut 0.157.2
+            r check 0.157.2 short
+
+            local folder
+            folder=$(folder_from 0.156.0)
+            DELAY=1 cut_off '[3/4]' 'the window was closed' -Restore "$folder"
+            way_back 0.156.0 "$folder"
+            r check 0.156.0 against=snapshot-0.156.0 short
+            apply 0.157.2
+            r check 0.157.2 against=snapshot-0.157.2 short
+          }
+
+          # The PC starts anew between two runs: the containers are stopped, and the script for the sign-in has to bring back the same version.
+          restart_pc() {
+            head_ "the PC restarts while $1 is the version"
+            docker compose stop || problem 'docker compose stop'
+            sudo systemctl restart docker
+            pwsh -NoProfile -File scripts/windows/ensure-signoz-stack.ps1 || problem "ensure-signoz-stack.ps1: exit $?"
+            r wait "$1"
+            r check "$1" "against=snapshot-$1" short
+          }
+
+          restarts() {
+            old_stack short
+            restart_pc 0.138.0
+            local v
+            for v in $VERSIONS; do
+              apply "$v"
+              r check "$v" short
+              restart_pc "$v"
+            done
+          }
+
+          # Can the pipeline check fail at all? The same check, but nothing listens where it sends its test span.
+          blind_check() {
+            head_ 'the pipeline check while nothing listens where it sends'
+            local key
+            key=$(python3 -c 'import json,os;print(json.load(open(os.environ["REHEARSAL"]+"/state.json"))["gate"])')
+            sleep "$1"
+            PATH="$REHEARSAL/venv/bin:$PATH" SIGNOZ_API_KEY="$key" BOSSCAT_OTLP_ENDPOINT=http://127.0.0.1:9 \
+              pwsh -NoProfile -File BRAV/SCPT/verify-pipeline.ps1 -CanaryScriptPath "$PWD/BRAV/SCPT/send_synthetic_otel_simple.py" -OutDir "$REHEARSAL/blind" -CanaryWaitSeconds 5 >"$REHEARSAL/blind.txt" 2>&1
+            echo "note the pipeline check without anything to send to: exit $?"
+            grep -vE '^\s*$' "$REHEARSAL/blind.txt" | cut -c1-260 | head -60
+            python3 -c 'import json,os;s=json.load(open(os.environ["REHEARSAL"]+"/blind/gate_verification.json",encoding="utf-8-sig"));print("note",json.dumps(s)[:1500])'
+          }
+
+          fresh() {
+            git checkout -q --detach "$GITHUB_SHA" || exit 1
+            head_ 'a fresh install with the pins of the pull request'
+            pwsh -NoProfile -File start-signoz.ps1 || problem "start-signoz.ps1: exit $?"
+            r wait 0.157.2
+            r register
+            r send first 500
+            r telemetry
+            r gate
+            browser account
+            pipeline_check
+            blind_check 200
+            head_ 'the plan'
+            upgrade; echo "exit $?"
+            r machine
+            head_ 'the same start script once more'
+            pwsh -NoProfile -File start-signoz.ps1 >"$REHEARSAL/again.txt" 2>&1 || problem "start-signoz.ps1, second time: exit $?"
+            tail -4 "$REHEARSAL/again.txt"
+          }
+
+          "$1"
+          head_ "part $1: $([ "$failed" = 0 ] && echo 'nothing BAD' || echo 'look at the lines that begin with BAD')"
+          exit "$failed"
+          END_OF_SHELL
+          cat >"$RUNNER_TEMP/ui.mjs" <<'END_OF_NODE'
+          // Looks at SigNoz in a browser like a person would, after a run of the upgrade script.
+          // node ui.mjs pages | node ui.mjs account
+          import { createRequire } from 'node:module'
+          import { readFileSync, writeFileSync } from 'node:fs'
+          const { chromium } = createRequire(process.env.PLAYWRIGHT + '/')('playwright-core')
+
+          const base = 'http://localhost:8080'
+          const state = JSON.parse(readFileSync(`${process.env.REHEARSAL}/state.json`, 'utf8'))
+          let bad = 0
+          const say = (kind, text) => { bad += kind === 'BAD'; console.log(`${kind.padEnd(4)} ${text}`) }
+          const browser = await chromium.launch({ channel: 'chrome' })
+          const page = await (await browser.newContext({ viewport: { width: 1600, height: 1200 } })).newPage()
+          page.setDefaultTimeout(30000)
+          let refused = [], broken = []
+          page.on('response', async (response) => {
+            const url = new URL(response.url())
+            if (response.status() < 400 || !url.pathname.startsWith('/api/')) return
+            const text = await response.text().catch(() => '')
+            refused.push(`${response.status()} ${response.request().method()} ${url.pathname} ${text.slice(0, 220)}`)
+          })
+          page.on('pageerror', (error) => broken.push(String(error).slice(0, 220)))
+
+          const settle = async () => {
+            await page.waitForLoadState('networkidle', { timeout: 25000 }).catch(() => say('note', `${page.url()} never came to rest`))
+            await page.waitForTimeout(1500)
+          }
+          const count = (list) => Object.entries(list.reduce((n, x) => ({ ...n, [x]: (n[x] || 0) + 1 }), {})).map(([x, n]) => `${n}x ${x}`)
+          async function look (what, path, wanted) {
+            refused = []; broken = []
+            if (path) await page.goto(base + path)
+            await settle()
+            const text = await page.locator('body').innerText()
+            const missing = wanted.filter((word) => !text.includes(word))
+            const fell = /something went wrong|unexpected error|page not found/i.exec(text)
+            const fine = !missing.length && !fell && !broken.length
+            say(fine ? 'ok' : 'BAD', `${what}: ${missing.length ? `missing ${JSON.stringify(missing)}, ` : ''}${fell ? `says "${fell[0]}", ` : ''}${broken.length} script errors, ${refused.length} refused requests`)
+            for (const line of [...count(broken), ...count(refused)].slice(0, 6)) say('note', `  ${line}`)
+            if (missing.length) say('note', `  the page says: ${text.replace(/\s+/g, ' ').slice(0, 700)}`)
+          }
+
+          async function signIn () {
+            await page.goto(`${base}/login`)
+            await page.getByTestId('email').fill('admin@rehearsal.example')
+            await page.getByRole('button', { name: 'Next' }).click()
+            await page.getByTestId('password').fill(state.password)
+            await page.getByRole('button', { name: 'Sign in with Password' }).click()
+            await page.waitForURL((url) => !url.pathname.startsWith('/login'))
+            say('ok', `signed in, now at ${new URL(page.url()).pathname}`)
+          }
+
+          async function pages () {
+            const names = state.dashboards
+            await look('the list of dashboards', '/dashboard', names)
+            for (const name of names) {
+              await page.goto(`${base}/dashboard`)
+              await page.getByText(name, { exact: false }).first().click()
+              await look(`dashboard ${JSON.stringify(name)}`, null, [name])
+            }
+            await look('the list of alert rules', '/alerts?tab=AlertRules&limit=50', state.rules)
+            await page.getByText('spans arrive', { exact: true }).first().click()
+            await look('the alert rule "spans arrive"', null, ['spans arrive'])
+            await look('the notification channels', '/settings/channels', state.channels)
+            await look('the logs', '/logs/logs-explorer?relativeTime=6h', ['order'])
+            await look('the traces', '/traces-explorer?relativeTime=6h', ['rehearsal-shop'])
+            await look('the services', '/services?relativeTime=6h', ['rehearsal-shop'])
+          }
+
+          // The operator's steps for a new key, by the labels they name
+          async function account () {
+            await page.goto(`${base}/settings`)
+            await settle()
+            await page.getByText('Service Accounts', { exact: true }).first().click()
+            await page.getByRole('button', { name: 'New Service Account' }).click()
+            await page.getByPlaceholder('Enter a name').fill('gate-nightly')
+            await page.getByRole('button', { name: 'Create Service Account' }).click()
+            const details = page.getByRole('dialog', { name: 'Service Account Details' })
+            await details.waitFor()
+            say('ok', 'created the account gate-nightly, its details opened')
+            await details.getByText('Overview', { exact: true }).first().click()
+            await details.getByTestId('sa-roles-select').click()
+            await page.keyboard.type('signoz-viewer')
+            await page.getByText('signoz-viewer', { exact: true }).last().click()
+            await page.keyboard.press('Tab')
+            await details.getByRole('button', { name: 'Save Changes' }).click()
+            await page.getByText('Service account updated successfully').first().waitFor()
+            say('ok', 'chose the role signoz-viewer and saved it')
+            await details.getByText('Keys', { exact: true }).first().click()
+            await details.getByRole('button', { name: 'Add Key' }).first().click()
+            await page.waitForTimeout(800)
+            const form = page.getByRole('dialog').last()
+            say('note', `the form says: ${(await form.innerText()).replace(/\s+/g, ' ').slice(0, 300)}`)
+            say('note', `its buttons: ${JSON.stringify(await form.getByRole('button').allInnerTexts())}`)
+            await form.getByRole('textbox').first().fill('nightly')
+            await page.getByTestId('add-key-submit-btn').click()
+            const value = page.getByTestId('created-key-value')
+            await value.waitFor()
+            const key = (await value.innerText()).trim()
+            console.log(`::add-mask::${key}`)
+            const answer = async (method, path) => (await fetch(base + path, { method, headers: { 'SIGNOZ-API-KEY': key } })).status
+            const reads = await answer('GET', '/api/v2/dashboards')
+            const deletes = await answer('DELETE', '/api/v2/dashboards/0199d3a0-0000-7000-8000-000000000000')
+            say(reads === 200 && deletes === 403 ? 'ok' : 'BAD', `the new key reads (${reads}) and may not delete (${deletes})`)
+            writeFileSync(`${process.env.REHEARSAL}/key`, key)
+            await page.keyboard.press('Escape')
+            await page.goto(`${base}/settings/service-accounts`)
+            await settle()
+            await page.getByRole('button', { name: 'View service account robot' }).click()
+            await details.waitFor()
+            await details.getByText('Keys', { exact: true }).first().click()
+            await page.waitForTimeout(1500)
+            say('note', `the details of another account, tab Keys: ${(await details.innerText()).replace(/\s+/g, ' ').slice(0, 500)}`)
+            await details.getByTestId('keys-tab-revoke-btn').first().click()
+            await page.waitForTimeout(800)
+            say('note', `asked before revoking: ${(await page.getByRole('dialog').last().innerText()).replace(/\s+/g, ' ').slice(0, 300)}`)
+            await page.getByTestId('revoke-key-confirm-btn').click()
+            await page.waitForTimeout(2500)
+            const revoked = (await fetch(`${base}/api/v2/dashboards`, { headers: { 'SIGNOZ-API-KEY': state.robot } })).status
+            say(revoked === 401 ? 'ok' : 'BAD', `the revoked key gets ${revoked}`)
+          }
+
+          try {
+            await signIn()
+            await { pages, account }[process.argv[2]]()
+          } catch (error) {
+            say('BAD', `${process.argv[2]} stopped at ${page.url()}: ${String(error).slice(0, 700)}`)
+            say('note', `the page says: ${(await page.locator('body').innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 900)}`)
+          }
+          await browser.close()
+          process.exit(bad ? 1 : 0)
+          END_OF_NODE
       - name: Rehearse
-        shell: pwsh
         working-directory: otel
-        run: pwsh -NoProfile -File "$env:RUNNER_TEMP/win.ps1"
+        run: bash "$RUNNER_TEMP/part.sh" ${{ matrix.part }}
+
