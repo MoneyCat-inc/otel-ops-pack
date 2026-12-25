@@ -29,6 +29,10 @@
     A folder below backups/signoz-upgrade/. Puts the metastore of that folder back and starts the
     version it came from. What changed in SigNoz since then is lost there; the metastore that gets
     replaced is copied into the same folder first.
+
+    ClickHouse stays as it is, and the older version runs with the newer tables. But once 0.150.0 has
+    migrated them, the search for traces by attribute in 0.138.0 ends with an error. To go back that
+    far, first put your copies of ClickHouse and ZooKeeper back.
 .PARAMETER TimeoutSeconds
     How long to wait each time: for ClickHouse, for a SigNoz that compose no longer waits for, and
     for the collector (default: 600).
