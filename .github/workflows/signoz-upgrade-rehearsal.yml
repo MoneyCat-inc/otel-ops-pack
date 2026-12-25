@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [twice]
+        part: [crash1, crash2, older, stopping_between, two_back]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -472,17 +472,6 @@ jobs:
                             'reduceTo': 'avg', 'legend': '', 'disabled': False, 'offset': 0, 'pageSize': 0}}
 
 
-          def old_rule(name, alert_type, kind, queries, channels=('old hook',), rule_type='threshold_rule'):
-              asked = {'queryType': kind, 'panelType': 'graph', 'unit': '', 'builderQueries': {}, 'chQueries': {}, 'promQueries': {}}
-              asked[{'builder': 'builderQueries', 'clickhouse_sql': 'chQueries', 'promql': 'promQueries'}[kind]] = queries
-              body = {'alert': name, 'alertType': alert_type, 'ruleType': rule_type, 'version': 'v4', 'evalWindow': '5m0s', 'frequency': '1m0s',
-                      'condition': {'compositeQuery': asked, 'op': '1', 'target': 0, 'matchType': '1', 'selectedQueryName': 'A'},
-                      'labels': {'severity': 'warning'}, 'annotations': {'summary': name, 'description': name}}
-              if channels:
-                  body['preferredChannels'] = list(channels)
-              return body
-
-
           def old_start():
               password, hook = new_password(), os.environ['HOOK']
               call('POST', '/api/v1/register', {'name': 'admin', 'orgDisplayName': 'rehearsal', 'email': ADMIN, 'password': password})
@@ -492,15 +481,14 @@ jobs:
               print(f'::add-mask::{key}')
               save('state', {'t0': int(time.time() * 1000) - 60000, 'password': password, 'gate': key})
               call('POST', '/api/v1/channels', {'name': 'old hook', 'webhook_configs': [{'url': f'{hook}/old', 'send_resolved': True}]}, token)
-              error = {'id': '1', 'op': '=', 'value': 'ERROR', 'key': {'key': 'severity_text', 'dataType': 'string', 'type': '', 'isColumn': True, 'isJSON': False}}
-              one = lambda text: {'A': {'name': 'A', 'query': text, 'legend': '', 'disabled': False}}
+              count = [{'expression': 'count()'}]
               made = {'rules': [], 'dashboards': [], 'channels': ['old hook']}
-              for body in (old_rule('old spans', 'TRACES_BASED_ALERT', 'builder', old_query('traces')),
-                           old_rule('errors without a channel', 'LOGS_BASED_ALERT', 'builder', old_query('logs', items=[error]), ()),
-                           old_rule('old SQL', 'TRACES_BASED_ALERT', 'clickhouse_sql', one(SQL_GOOD)),
-                           old_rule('old SQL on system tables', 'METRIC_BASED_ALERT', 'clickhouse_sql', one(SQL_REFUSED)),
-                           old_rule('old PromQL', 'METRIC_BASED_ALERT', 'promql', one(PROMQL), rule_type='promql_rule'),
-                           rule('old, fifth form', 'TRACES_BASED_ALERT', 'builder', {'signal': 'traces', 'aggregations': [{'expression': 'count()'}]}, ['old hook'])):
+              # Only rules of the fifth form: 0.135.1 does not start on data of 0.96.1 that has rules of the fourth.
+              for body in (rule('old spans', 'TRACES_BASED_ALERT', 'builder', {'signal': 'traces', 'aggregations': count}, ['old hook']),
+                           rule('old errors', 'LOGS_BASED_ALERT', 'builder', {'signal': 'logs', 'aggregations': count, 'filter': {'expression': "severity_text = 'ERROR'"}}, ['old hook']),
+                           rule('old SQL', 'TRACES_BASED_ALERT', 'clickhouse_sql', {'query': SQL_GOOD}, ['old hook']),
+                           rule('old SQL on system tables', 'METRIC_BASED_ALERT', 'clickhouse_sql', {'query': SQL_REFUSED}, ['old hook']),
+                           rule('old PromQL', 'METRIC_BASED_ALERT', 'promql', {'query': PROMQL}, ['old hook'], 'promql_rule')):
                   code, said = call('POST', '/api/v1/rules', body, token, ok=None)
                   say('note', f'rule {body["alert"]!r}: {code}' + ('' if code == 200 else f' {json.dumps(said)[:300]}'))
                   made['rules'] += [body['alert']] if code == 200 else []
@@ -1139,9 +1127,9 @@ jobs:
           start_and_plan() {
             head_ 'docker compose start, a minute, the plan'
             if ! docker compose start; then
-              echo 'It ended with an error: ten minutes in the steps, two here, then once more.'
-              sleep 120
-              docker compose start || echo 'still an error'
+              echo 'It ended with an error: a minute, then again.'
+              sleep 60
+              docker compose start || { echo 'Still an error: ten minutes in the steps, two here, then once more.'; sleep 120; docker compose start || echo 'still an error'; }
             fi
             sleep 60
             upgrade | tee "$REHEARSAL/plan.txt"
@@ -1247,14 +1235,15 @@ jobs:
             docker ps -a --format '{{.Names}} {{.Image}} {{.Status}}'
           }
 
+          # crash "<version>:<seconds into its migrations> ..."; several cuts in a row for the same version, then the run that goes through
           crash() {
             old_stack short
-            local v current=0.138.0 seconds cut
+            local v current=0.138.0 cut
             for v in $VERSIONS; do
-              case $v in 0.150.0|0.152.0) seconds='1 4 8 12' ;; *) seconds='0.5 1.5' ;; esac
-              for cut in $seconds; do
-                power_loss "$cut"
-                docker compose start || { sleep 120; docker compose start; } || problem 'docker compose start'
+              for cut in $1; do
+                [ "${cut%:*}" = "$v" ] || continue
+                power_loss "${cut#*:}"
+                docker compose start || { sleep 60; docker compose start; } || problem 'docker compose start'
                 sleep 60
                 upgrade | tee "$REHEARSAL/plan.txt"
                 grep -qF "  $v with collector" "$REHEARSAL/plan.txt" && echo "ok   the plan still lists $v" || problem "the plan no longer lists $v"
@@ -1267,6 +1256,8 @@ jobs:
             done
             r schema every
           }
+          crash1() { crash '0.143.0:0.4 0.143.0:1.2 0.150.0:2 0.150.0:4.5 0.150.0:7 0.150.0:10 0.150.0:14'; }
+          crash2() { crash '0.152.0:1.5 0.152.0:3 0.152.0:5 0.152.0:7 0.152.0:8.5 0.156.0:0.6 0.157.2:0.6'; }
 
           # Nothing but the five runs: what the tables look like then is what every other way has to end with.
           plain() {
@@ -1385,6 +1376,28 @@ jobs:
             r check 0.143.0 against=snapshot-0.143.0 "gone=$GONE" short
           }
 
+          # Two versions back, one after the other. 0.138.0 then meets tables that 0.150.0 has migrated: from the way back over all
+          # versions at once, its search for traces by attribute is expected to fail (lines with BAD). The last resort has to mend that.
+          two_back() {
+            old_stack short
+            copy_volumes
+            batches >"$REHEARSAL/packed.txt"
+            r wait 0.138.0
+            apply 0.143.0
+            r check 0.143.0 short
+            apply 0.150.0
+            r check 0.150.0 short
+            way_back 0.143.0 "$(folder_from 0.143.0)"
+            r check 0.143.0 against=snapshot-0.143.0 short
+            way_back 0.138.0 "$(folder_from 0.138.0)"
+            head_ 'expected here: BAD for the spans by the API, nothing else'
+            r check 0.138.0 against=snapshot-0.138.0 short
+            head_ 'from here on nothing BAD is expected'
+            last_resort "$(folder_from 0.138.0)"
+            apply 0.143.0
+            r check 0.143.0 "gone=$GONE" short
+          }
+
           # Two migrators at once: the window was closed, its migrator goes on, and the next run starts another one too early
           migrators() { docker ps --format '{{.Names}} {{.Status}}' | grep migrator-run; }
           twice() {
@@ -1443,6 +1456,14 @@ jobs:
             git diff --stat
             docker compose up -d --wait signoz-otel-collector || problem 'docker compose up'
             stop_and_count 'with exec' 0.157.2
+          }
+          stopping_between() {
+            old_stack short
+            local v
+            for v in 0.143.0 0.150.0 0.152.0; do
+              apply "$v"
+              stop_and_count "SigNoz $v" "$v"
+            done
           }
           blind_check() {
             head_ 'the pipeline check while nothing listens where it sends'
