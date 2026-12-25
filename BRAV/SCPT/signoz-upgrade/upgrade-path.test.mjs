@@ -178,6 +178,10 @@ test('docker-compose.yml pins the end of the upgrade path', () => {
   assert.ok(upgradePath.steps.slice(0, -1).every((step) => step.requiredStop === true));
 });
 
+test('docker-compose.yml hands the stop signal to the collector', () => {
+  assert.match(read('docker-compose.yml'), /&&\s+exec \/signoz-otel-collector --config=/);
+});
+
 test('the four start scripts ask the guard before they start anything', () => {
   for (const name of ['start-signoz.ps1', 'startup-observability.ps1', 'BRAV/SCPT/setup.ps1', LOGON]) {
     const code = read(name).replace(/<#[\s\S]*?#>/g, '').replace(/^\s*#.*$/gm, '');
