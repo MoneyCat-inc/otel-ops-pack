@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [copies]
+        part: [plain, back]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -419,6 +419,19 @@ jobs:
               return token
 
 
+          def fetch(url):
+              # A public file. The server now and then answers 503, so try for five minutes.
+              for left in range(20, 0, -1):
+                  try:
+                      with urllib.request.urlopen(url, timeout=60) as r:
+                          return r.read()
+                  except OSError as e:  # HTTPError is one of them
+                      if left == 1:
+                          raise
+                      say('note', f'{url}: {e}, once more in 15 s')
+                      time.sleep(15)
+
+
           def seed():
               token, hook = register(), os.environ['HOOK']
               call('POST', '/api/v1/channels', {'name': 'rehearsal hook', 'webhook_configs': [{'url': f'{hook}/named', 'send_resolved': True}]}, token)
@@ -426,8 +439,7 @@ jobs:
               for body in rules():
                   call('POST', '/api/v1/rules', body, token)
               # SigNoz's own test dashboard of that version, with every kind of panel and query
-              with urllib.request.urlopen('https://raw.githubusercontent.com/SigNoz/signoz/v0.138.0/pkg/types/dashboardtypes/testdata/perses.json', timeout=60) as r:
-                  spec = json.loads(r.read())
+              spec = json.loads(fetch('https://raw.githubusercontent.com/SigNoz/signoz/v0.138.0/pkg/types/dashboardtypes/testdata/perses.json'))
               refused = copy.deepcopy(spec)
               for panel in refused['panels'].values():
                   for q in panel['spec'].get('queries') or []:
@@ -496,8 +508,7 @@ jobs:
               boards = [json.loads(pathlib.Path(f).read_text(encoding='utf-8-sig')) for f in (
                   'queue-steward-dashboard.json', 'queue-steward-dashboard-logs.json', 'signoz-queue-pressure-dashboard.json', 'docs/dashboards/memx-dashboard.json')]
               for name in ('hostmetrics/hostmetrics', 'key-operations/key-operations', 'apm/db-calls-monitoring'):
-                  with urllib.request.urlopen(f'https://raw.githubusercontent.com/SigNoz/dashboards/705ab2f115e7ee847e25a88110c421cb8fd3f850/{name}.json', timeout=60) as r:
-                      boards.append(json.loads(r.read()))
+                  boards.append(json.loads(fetch(f'https://raw.githubusercontent.com/SigNoz/dashboards/705ab2f115e7ee847e25a88110c421cb8fd3f850/{name}.json')))
               graph = next(w for w in boards[-1]['widgets'] if w.get('panelTypes') == 'graph')
               graph['query'].update(queryType='clickhouse_sql', clickhouse_sql=[{'name': 'A', 'query': SQL_REFUSED, 'legend': '', 'disabled': False}])
               for body in boards:
