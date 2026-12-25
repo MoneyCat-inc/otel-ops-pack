@@ -2,12 +2,19 @@
 .SYNOPSIS
   End-to-end verification of OTel → SigNoz pipeline with summary JSON.
 .DESCRIPTION
-  Runs quick-monitor (service/ports/docker), sends a canary trace, and writes
-  out/outcome JSON for dashboards or CI. Exit codes:
-    0 = OK (GREEN)
-    1 = WARNING / could not fully confirm (manual check advised)
-    2 = FAIL (RED / auto-HOLD threshold met)
-    
+  Runs quick-monitor (SigNoz's health, the Windows collector's service), sends a
+  canary trace, and writes out/outcome JSON for dashboards or CI. Only the span that
+  this run sent counts: it is looked up by its trace ID, in the SigNoz API and then
+  in ClickHouse.
+  Exit codes:
+    0 = OK (GREEN): the span is in SigNoz
+    1 = WARNING / could not fully confirm (manual check advised): nobody could say
+        whether the span is there, or there was no script to send one
+        (a 1 without a new result file: this script itself broke off)
+    2 = FAIL (RED / auto-HOLD threshold met): the span is not there or could not be
+        sent, quick-monitor found something down, or the collector's log speaks of
+        drops or retries. With BOSSCAT_STRICT=1 every WARNING is a FAIL.
+
   Part of BossCat OEM Gate Hardening Framework
 #>
 
@@ -56,14 +63,14 @@ function Ensure-Dir([string]$p) {
 function Invoke-SigNozApiTraceCheck {
   <#
   .SYNOPSIS
-    Queries SigNoz Trace API to explicitly confirm span ingestion (with optional trace ID pinning).
+    Asks the SigNoz Trace API for one trace ID.
   .DESCRIPTION
-    Uses SigNoz v5 Trace API (POST /api/v5/query_range) to verify span ingestion.
-    - If TraceId provided: Pinpoint verification of EXACT trace (forensic-grade)
-    - If no TraceId: Falls back to serviceName filter (standard verification)
-    
-    Returns span timestamp for ingest latency calculation.
-    
+    Uses SigNoz v5 Trace API (POST /api/v5/query_range). There is no search by service name: another span of the
+    same service (an earlier canary, somebody's test) says nothing about the span of this run.
+
+    Also returns the time of the span where the answer has it as a number. SigNoz v0.138.0 and v0.157.2 write it as
+    text, so with them there is no ingest latency from here.
+
     References:
     - SigNoz Trace API: https://signoz.io/docs/traces-management/trace-api/overview/
     - OTLP HTTP: Windows collector default 5321; SigNoz Docker direct via BOSSCAT_OTLP_ENDPOINT=http://127.0.0.1:4318
@@ -71,9 +78,9 @@ function Invoke-SigNozApiTraceCheck {
   param(
     [string]$BaseUrl = "http://localhost:8080",
     [string]$ApiKeyEnv = "SIGNOZ_API_KEY",
-    [string]$ServiceName = "synthetic-windows-check",
-    [string]$TraceId = "",
-    [int]$LookbackSeconds = 180
+    [Parameter(Mandatory)][string]$TraceId,
+    [int]$LookbackSeconds = 180,
+    [int64]$SentMs = 0
   )
   
   # Read API key from environment (prefer current process env var)
@@ -88,6 +95,9 @@ function Invoke-SigNozApiTraceCheck {
 
   $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
   $startMs = $nowMs - ($LookbackSeconds * 1000)
+  # The window reaches back to the moment of sending, however long the waits were (and a minute further, for the clocks)
+  if ($SentMs) { $startMs = [math]::Min($startMs, $SentMs - 60000) }
+  $window = "last $([int](($nowMs - $startMs) / 1000)) s"
 
   # Extract HTTP error body (PS7 ErrorDetails / HttpResponseMessage; PS5 WebException fallback)
   function Get-HttpErrorBody {
@@ -139,64 +149,41 @@ function Invoke-SigNozApiTraceCheck {
   } | ConvertTo-Json -Depth 12
   }
 
-  # Build initial (traceID) payload if available; otherwise serviceName
-  $filterExpr = if ($TraceId) { "traceID = '$TraceId'" } else { "serviceName = '$ServiceName'" }
-  $verificationMode = if ($TraceId) { "PINPOINT (traceID)" } else { "STANDARD (serviceName)" }
+  $filterExpr = "traceID = '$TraceId'"
+  $verificationMode = "PINPOINT (traceID)"
   $payload = New-TraceApiPayload -expr $filterExpr -StartMs $startMs -EndMs $nowMs
 
   try {
     $uri = $BaseUrl.TrimEnd('/') + "/api/v5/query_range"
-    Write-Host "[api-check] Mode: $verificationMode (last $LookbackSeconds s)..." -ForegroundColor Gray
+    Write-Host "[api-check] Mode: $verificationMode ($window)..." -ForegroundColor Gray
     
     # SigNoz v5 Trace API requires SIGNOZ-API-KEY header
     $resp = Invoke-RestMethod -Method Post -Uri $uri `
       -Headers @{ "SIGNOZ-API-KEY" = $apiKey } `
       -ContentType "application/json" -Body $payload -TimeoutSec 30
 
-    # Check for span presence
+    # Only a row with this very trace ID counts. An answer that is not SigNoz's own, or that is about another trace,
+    # is no answer to the question: it goes to the catch below, like any other fault of the API.
+    if ($null -eq $resp.data.data.results) { throw "SigNoz answered in another form than expected" }
+    $rows = @($resp.data.data.results | ForEach-Object { $_.rows } | Where-Object { $_ })
+    $hasSpan = [bool]($rows | Where-Object { $_.data.traceID -eq $TraceId })
+    if ($rows -and -not $hasSpan) { throw "SigNoz answered about another trace than the one asked for" }
+
     $json = ($resp | ConvertTo-Json -Depth 20)
-    $hasSpan = ($json -match '"traceID"')
-    
-    # Extract timestamp for latency calculation (nanoseconds or milliseconds depending on SigNoz version)
+    # Extract timestamp for latency calculation, if it is a number (nanoseconds or milliseconds)
     $timestampMs = $null
     $tsMatch = [regex]::Match($json, '"timestamp"\s*:\s*([0-9]+)')
     if ($tsMatch.Success) {
       $rawTs = [int64]$tsMatch.Groups[1].Value
-      # SigNoz typically returns nanoseconds; convert to milliseconds
+      # Nanoseconds: convert to milliseconds
       $timestampMs = if ($rawTs -gt 9999999999999) { [int64]($rawTs / 1000000) } else { $rawTs }
     }
     
     if ($hasSpan) {
-      $mode = if ($TraceId) { "PINPOINT ✓" } else { "STANDARD ✓" }
-      Write-Host "[api-check] $mode Span confirmed via SigNoz API" -ForegroundColor Green
+      Write-Host "[api-check] PINPOINT ✓ Span confirmed via SigNoz API" -ForegroundColor Green
       return @{ ok = $true; reason = "span_found"; timestampMs = $timestampMs; mode = $verificationMode }
     } else {
-      # Fallback to serviceName if traceID path empty
-      if ($TraceId) {
-        $fallbackExpr = "serviceName = '$ServiceName'"
-        Write-Host "[api-check] Fallback to serviceName filter..." -ForegroundColor Yellow
-        $payload2 = New-TraceApiPayload -expr $fallbackExpr -StartMs $startMs -EndMs $nowMs
-        try {
-          $resp2 = Invoke-RestMethod -Method Post -Uri $uri `
-            -Headers @{ "SIGNOZ-API-KEY" = $apiKey } `
-            -ContentType "application/json" -Body $payload2 -TimeoutSec 30
-          $json2 = ($resp2 | ConvertTo-Json -Depth 20)
-          $hasSpan2 = ($json2 -match '"traceID"')
-          $timestampMs2 = $null
-          $tsMatch2 = [regex]::Match($json2, '"timestamp"\s*:\s*([0-9]+)')
-          if ($tsMatch2.Success) {
-            $rawTs2 = [int64]$tsMatch2.Groups[1].Value
-            $timestampMs2 = if ($rawTs2 -gt 9999999999999) { [int64]($rawTs2 / 1000000) } else { $rawTs2 }
-          }
-          if ($hasSpan2) {
-            Write-Host "[api-check] STANDARD ✓ Span confirmed via SigNoz API (serviceName)" -ForegroundColor Green
-            return @{ ok = $true; reason = "span_found_service"; timestampMs = $timestampMs2; mode = "STANDARD (serviceName)" }
-          }
-        } catch {
-            Write-Warning "[api-check] Fallback request failed: $(Get-HttpErrorBody $_)"
-        }
-      }
-      Write-Warning "[api-check] No spans found (filter: $filterExpr, last $LookbackSeconds s)"
+      Write-Warning "[api-check] No spans found (filter: $filterExpr, $window)"
       return @{ ok = $false; reason = "no_span_found"; timestampMs = $null; mode = $verificationMode }
     }
   } catch {
@@ -204,6 +191,34 @@ function Invoke-SigNozApiTraceCheck {
     Write-Warning "[api-check] Request failed: $errMsg"
     return @{ ok=$false; reason="http_error"; timestampMs=$null; error=$errMsg }
   }
+}
+
+function Find-ClickHouseSpan {
+  <#
+  .SYNOPSIS
+    Looks for one trace ID in ClickHouse itself (works without API auth).
+  .DESCRIPTION
+    asked = at least one of the two span tables gave an answer. The older v2 tables still exist, but SigNoz no longer
+    writes spans into them, so they cannot tell whether a span is missing.
+  #>
+  param([Parameter(Mandatory)][string]$TraceId)
+
+  $result = @{ asked = $false; found = $false; timestampMs = $null }
+  foreach ($table in "distributed_signoz_index_v3", "signoz_index_v3") {
+    try {
+      $out = docker exec signoz-clickhouse clickhouse-client --query "SELECT traceID, toUnixTimestamp64Milli(timestamp) AS timestamp_ms FROM signoz_traces.$table WHERE traceID = '$TraceId' ORDER BY timestamp DESC LIMIT 1"
+      if ($LASTEXITCODE -ne 0) { continue }
+      $result.asked = $true
+      # Expect: traceID\ttimestamp
+      $parts = "$out" -split "\t"
+      if ($parts[0] -eq $TraceId) {
+        $result.found = $true
+        if ($parts.Length -ge 2) { $result.timestampMs = [int64]$parts[1] }
+        break
+      }
+    } catch { continue }
+  }
+  return $result
 }
 
 Ensure-Dir $OutDir
@@ -248,6 +263,7 @@ $env:OTEL_LOG_LEVEL = "info"
 
 $canarySendCode = 0
 $canaryConfirmed = $false
+$ownSpan = "unknown"      # found, missing or unknown: is the span of this run in SigNoz?
 $traceId = ""
 $canaryId = ""
 $sendTsNs = 0
@@ -318,8 +334,10 @@ if (Test-Path $CanaryScriptPath) {
   $psi.CreateNoWindow = $true
   
   $p = [System.Diagnostics.Process]::Start($psi)
+  # Both at the same time: an error text of more than 4 KB that nobody reads would stop the sender for good
+  $stderrTask = $p.StandardError.ReadToEndAsync()
   $stdout = $p.StandardOutput.ReadToEnd()
-  $stderr = $p.StandardError.ReadToEnd()
+  $stderr = $stderrTask.Result
   $p.WaitForExit()
   $canarySendCode = $p.ExitCode
   
@@ -342,7 +360,7 @@ if (Test-Path $CanaryScriptPath) {
     }
   } elseif (-not $traceId) {
     Write-Warning "[verify] Canary sent but TRACE_ID not captured from output."
-    Write-Host "[verify] ℹ️  Using standard serviceName-based verification" -ForegroundColor Yellow
+    Write-Host "[verify] ℹ️  Without it, the span of this run cannot be looked up" -ForegroundColor Yellow
   } else {
     Write-Host "[verify] ✓ Canary sent successfully (TRACE_ID: $traceId, CANARY_ID: $canaryId)" -ForegroundColor Green
   }
@@ -350,26 +368,29 @@ if (Test-Path $CanaryScriptPath) {
   Write-Host "[verify] Waiting up to $CanaryWaitSeconds s for ingestion..."
   Start-Sleep -Seconds $CanaryWaitSeconds
   
-  # Collector log check (heuristic)
+  # Collector log check (a hint only: a log line does not say whose span it speaks of, so it proves nothing)
   try {
     $log = docker logs --since 2m $CollectorName 2>&1
     if ($log -match "Exported spans" -or $log -match "exporter.*otlp" -or $log -match "TracesExporter" -or $log -match "clickhousetracesexporter") { 
       $canaryConfirmed = $true 
-      Write-Host "[verify] ✓ Canary confirmed in collector logs" -ForegroundColor Green
+      Write-Host "[verify] The collector's log speaks of its exporter (a hint, not a proof)" -ForegroundColor Gray
     } else {
-      Write-Warning "[verify] Could not confirm canary in collector logs"
+      Write-Host "[verify] The collector's log does not speak of its exporter" -ForegroundColor Gray
     }
   } catch {
     Write-Warning "[verify] Could not check collector logs: $_"
   }
   
-  # API-based verification (explicit - with trace ID pinning if available)
-  if ($SKIP_API) {
+  # The proof: the span of this run, looked up by its trace ID
+  if (-not $traceId) {
+    $apiCheck = @{ ok=$false; reason="no_trace_id"; mode="skipped"; timestampMs=$null }
+  } elseif ($SKIP_API) {
     Write-Host "`n[verify] API check SKIPPED (BOSSCAT_SKIP_API=1)" -ForegroundColor Yellow
     $apiCheck = @{ ok=$false; reason="skipped_by_config"; mode="skipped"; timestampMs=$null }
   } else {
     Write-Host "`n[verify] API check (SigNoz Trace API - forensic verification)..." -ForegroundColor Cyan
-    $apiCheck = Invoke-SigNozApiTraceCheck -ServiceName $ServiceName -TraceId $traceId -LookbackSeconds $LOOKBACK
+    $lookUp = @{ TraceId = $traceId; LookbackSeconds = $LOOKBACK; SentMs = [int64][math]::Floor($sendTsNs / 1000000) }
+    $apiCheck = Invoke-SigNozApiTraceCheck @lookUp
 
     # An empty result is not the same failure as a broken query path.
     #   http_error  -> the verification path itself is broken; do not retry, it will not self-heal
@@ -380,7 +401,7 @@ if (Test-Path $CanaryScriptPath) {
       for ($attempt = 1; $attempt -le $API_RETRIES -and -not $apiCheck.ok; $attempt++) {
         Write-Host "[verify] No span yet — ingestion lag suspected; retry $attempt/$API_RETRIES in ${API_RETRY_WAIT_SEC}s..." -ForegroundColor Yellow
         Start-Sleep -Seconds $API_RETRY_WAIT_SEC
-        $apiCheck = Invoke-SigNozApiTraceCheck -ServiceName $ServiceName -TraceId $traceId -LookbackSeconds $LOOKBACK
+        $apiCheck = Invoke-SigNozApiTraceCheck @lookUp
         if ($apiCheck.ok) {
           Write-Host "[verify] Span confirmed on retry $attempt — this was ingestion lag, not an API failure" -ForegroundColor Green
           $apiCheck.retries = $attempt
@@ -388,60 +409,48 @@ if (Test-Path $CanaryScriptPath) {
       }
       if (-not $apiCheck.ok) { $apiCheck.retries = $API_RETRIES }
     }
+  }
 
+  if ($apiCheck.ok) {
+    $ownSpan = "found"
+  } elseif ($traceId) {
     # Fallback: ClickHouse direct query (works without API auth).
     # Reached only after retries are exhausted, or immediately for reasons that will not self-heal.
-    if (-not $apiCheck.ok) {
-      Write-Host "[verify] API check failed (${apiCheck.reason ?? 'n/a'}) — attempting ClickHouse fallback..." -ForegroundColor Yellow
-      try {
-        $chQueries = @(
-          "SELECT traceID, toUnixTimestamp64Milli(timestamp) AS timestamp_ms FROM signoz_traces.distributed_signoz_index_v3 WHERE traceID = '$traceId' ORDER BY timestamp DESC LIMIT 1",
-          "SELECT traceID, toUnixTimestamp64Milli(timestamp) AS timestamp_ms FROM signoz_traces.signoz_index_v3 WHERE traceID = '$traceId' ORDER BY timestamp DESC LIMIT 1",
-          "SELECT traceID, toUnixTimestamp64Milli(timestamp) AS timestamp_ms FROM signoz_traces.distributed_signoz_index_v2 WHERE traceID = '$traceId' ORDER BY timestamp DESC LIMIT 1",
-          "SELECT traceID, toUnixTimestamp64Milli(timestamp) AS timestamp_ms FROM signoz_traces.signoz_index_v2 WHERE traceID = '$traceId' ORDER BY timestamp DESC LIMIT 1",
-          "SELECT traceID, toUnixTimestamp64Milli(timestamp) AS timestamp_ms FROM signoz_traces.distributed_signoz_index_v3 WHERE serviceName = '$ServiceName' ORDER BY timestamp DESC LIMIT 1",
-          "SELECT traceID, toUnixTimestamp64Milli(timestamp) AS timestamp_ms FROM signoz_traces.signoz_index_v3 WHERE serviceName = '$ServiceName' ORDER BY timestamp DESC LIMIT 1",
-          "SELECT traceID, toUnixTimestamp64Milli(timestamp) AS timestamp_ms FROM signoz_traces.distributed_signoz_index_v2 WHERE serviceName = '$ServiceName' ORDER BY timestamp DESC LIMIT 1",
-          "SELECT traceID, toUnixTimestamp64Milli(timestamp) AS timestamp_ms FROM signoz_traces.signoz_index_v2 WHERE serviceName = '$ServiceName' ORDER BY timestamp DESC LIMIT 1"
-        )
-        $found = $false
-        $tsMs = $null
-        foreach ($q in $chQueries) {
-          try {
-            $out = docker exec signoz-clickhouse clickhouse-client --query "$q"
-            if ($out) {
-              $found = $true
-              # Expect: traceID\ttimestamp
-              $parts = $out -split "\t"
-              if ($parts.Length -ge 2) {
-                $rawTs = [int64]$parts[1]
-                $tsMs = if ($rawTs -gt 9999999999999) { [int64]($rawTs / 1000000) } else { $rawTs }
-              }
-              break
-            }
-          } catch { continue }
-        }
-        if ($found) {
-          Write-Host "[verify] ✓ ClickHouse fallback confirmed span presence" -ForegroundColor Green
-          # Record what the fallback rescued. Without this the artifact says only "CLICKHOUSE",
-          # which cannot distinguish a broken API from a span that simply had not landed yet —
-          # the ambiguity that made the 2026-08-14 run unreadable.
-          $apiCheck = @{
-            ok            = $true
-            reason        = "clickhouse_trace_found"
-            mode          = "CLICKHOUSE"
-            timestampMs   = $tsMs
-            fallback_from = $apiCheck.reason
-            retries       = $apiCheck.retries
-            # Carry the original error through the rebuild. Without this the rescue erases the only
-            # description of what broke, which for an intermittent fault is the whole diagnosis.
-            error         = $apiCheck.error
-          }
-        }
-      } catch { }
+    Write-Host "[verify] Not confirmed by the API ($($apiCheck.reason)) — asking ClickHouse..." -ForegroundColor Yellow
+    $clickHouse = Find-ClickHouseSpan -TraceId $traceId
+    # Where the API could not be asked, the span has had no second chance yet: it gets the same retries here
+    for ($attempt = 1; $attempt -le $API_RETRIES -and $apiCheck.reason -ne "no_span_found" -and $clickHouse.asked -and -not $clickHouse.found; $attempt++) {
+      Write-Host "[verify] No span yet in ClickHouse; retry $attempt/$API_RETRIES in ${API_RETRY_WAIT_SEC}s..." -ForegroundColor Yellow
+      Start-Sleep -Seconds $API_RETRY_WAIT_SEC
+      $clickHouse = Find-ClickHouseSpan -TraceId $traceId
+    }
+    if ($clickHouse.found) {
+      Write-Host "[verify] ✓ ClickHouse fallback confirmed span presence" -ForegroundColor Green
+      $ownSpan = "found"
+      # Record what the fallback rescued. Without this the artifact says only "CLICKHOUSE",
+      # which cannot distinguish a broken API from a span that simply had not landed yet —
+      # the ambiguity that made the 2026-08-14 run unreadable.
+      $apiCheck = @{
+        ok            = $true
+        reason        = "clickhouse_trace_found"
+        mode          = "CLICKHOUSE"
+        timestampMs   = $clickHouse.timestampMs
+        fallback_from = $apiCheck.reason
+        retries       = $apiCheck.retries
+        # Carry the original error through the rebuild. Without this the rescue erases the only
+        # description of what broke, which for an intermittent fault is the whole diagnosis.
+        error         = $apiCheck.error
+      }
+    } elseif ($apiCheck.reason -eq "no_span_found" -or $clickHouse.asked) {
+      $ownSpan = "missing"
     }
   }
-  
+  if ($ownSpan -eq "missing") {
+    Write-Warning "[verify] This run's span is not in SigNoz (trace $traceId)"
+  } elseif ($ownSpan -eq "unknown" -and $canarySendCode -eq 0) {
+    Write-Warning "[verify] Nobody could say whether this run's span is in SigNoz ($($apiCheck.reason))"
+  }
+
   # Calculate ingest latency if we have both timestamps
   $ingestLatencyMs = $null
   if ($sendTsNs -and $apiCheck.timestampMs) {
@@ -474,24 +483,24 @@ if (Test-Path $CanaryScriptPath) {
   $ingestLatencyMs = $null
 }
 
-# Determine canary status (prefer API confirmation over log heuristic)
-$canaryStatus = if (($canarySendCode -eq 0) -and ($apiCheck.ok -or $canaryConfirmed)) { 
-  "pass" 
-} elseif ($canarySendCode -eq 0) { 
-  "warn" 
-} elseif ($canarySendCode -eq -1) {
+# Determine canary status: only the span of this run counts
+$canaryStatus = if ($canarySendCode -eq -1) {
   "skip"
-} else { 
-  "fail" 
+} elseif ($canarySendCode -ne 0 -or $ownSpan -eq "missing") {
+  "fail"
+} elseif ($ownSpan -eq "found") {
+  "pass"
+} else {
+  "warn"
 }
 
 # --- 3) Apply rollback rules (5m windows are enforced by your monitors; here we gate current run) ---
 Write-Host "`n[verify] Step 3/3: apply gate rules" -ForegroundColor Cyan
 
 $gate = [ordered]@{
-  collector_service_running = ($quickMonitor -eq "pass") # quick-monitor includes this check
-  otlp_reachable            = ($quickMonitor -eq "pass")
-  span_rate_nonzero         = ($canaryConfirmed -or $apiCheck.ok)  # API check OR log heuristic
+  collector_service_running = ((Get-Service -Name "otelcol-contrib" -ErrorAction SilentlyContinue).Status -eq "Running")
+  otlp_reachable            = ($canarySendCode -ne 2)     # 2 = the endpoint did not take the span; no other code says so
+  span_rate_nonzero         = ($ownSpan -eq "found")      # the span of this run, never the log heuristic
   export_drops_zero         = $true                       # best effort; flip if logs indicate drops
   error_ratio_under_5pct    = $true                       # requires metrics; assumed true here
 }
@@ -508,7 +517,7 @@ try {
 }
 
 # Decide outcome
-$hardFail = (-not $gate.collector_service_running) -or (-not $gate.otlp_reachable) -or (($canaryStatus -eq "fail") -and ($canarySendCode -ne -1)) -or (-not $gate.export_drops_zero)
+$hardFail = ($quickMonitor -ne "pass") -or (-not $gate.collector_service_running) -or (-not $gate.otlp_reachable) -or (($canaryStatus -eq "fail") -and ($canarySendCode -ne -1)) -or (-not $gate.export_drops_zero)
 $warn     = ($canaryStatus -eq "warn") -or (-not $gate.error_ratio_under_5pct) -or ($canaryStatus -eq "skip")
 
 # Apply STRICT mode if enabled (treat WARN as FAIL)
@@ -533,8 +542,9 @@ $summary = [ordered]@{
       trace_id           = $traceId
       canary_id          = $canaryId
       send_ts_ns         = $sendTsNs
-      log_confirmed      = $canaryConfirmed
-      api_confirmed      = $apiCheck.ok
+      own_span           = $ownSpan
+      log_confirmed      = $canaryConfirmed   # a hint only, no part of the outcome
+      api_confirmed      = ($apiCheck.reason -eq "span_found")   # by the API itself, not by ClickHouse
       api_reason         = $apiCheck.reason
       api_mode           = $apiCheck.mode
       # Present only when the ClickHouse fallback was used, so a reader can tell a rescued
@@ -568,7 +578,7 @@ $line = "{0},{1},{2},{3},{4},{5},{6},{7}" -f `
   $summary.steps.canary_send.log_confirmed,
   ($summary.steps.canary_send.ingest_latency_ms ?? ""),
   $summary.gate_checks.export_drops_zero,
-  ($traceId -ne "" ? "pinpoint" : "standard")
+  ($traceId -ne "" ? "pinpoint" : "none")
   
 $header = "timestamp_utc,outcome,exit_code,api_confirmed,log_confirmed,ingest_latency_ms,export_drops_zero,verification_mode"
 
