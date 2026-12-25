@@ -184,10 +184,12 @@ services:
       signoz-telemetrystore-migrator:
         condition: service_completed_successfully
     entrypoint: ["/bin/sh", "-c"]
+    # exec hands Docker's stop signal to the collector, which then writes what it has accepted and ends.
+    # Without it the shell keeps the signal, and Docker kills the collector after ten seconds.
     command:
       - |
         /signoz-otel-collector migrate sync check &&
-        /signoz-otel-collector --config=/etc/otel-collector-config.yaml
+        exec /signoz-otel-collector --config=/etc/otel-collector-config.yaml
     volumes:
       - ./signoz-collector-config.yaml:/etc/otel-collector-config.yaml:ro
     ports:
