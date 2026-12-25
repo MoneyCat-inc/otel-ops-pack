@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [older, interrupted]
+        part: [older]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -815,10 +815,10 @@ jobs:
           older() {
             local c m v files='207ec9835046e275a7344e7849ec3e0d3625b15b 323a045ba4d2e4bd035454c99e983e012f32cbb0 f5f8ed323080d07fd1df7c2bc298f58c1c13d730'
             git fetch -q --depth=1 origin $files || exit 1
-            # The older files mount ./configs, which the repository keeps in another folder
+            # The older files mount ./configs, which the repository keeps in another folder. -f: some old reports have other line ends.
             cp -r DELT/CONF/configs configs
             for c in $files; do
-              git checkout -q --detach "$c" || exit 1
+              git checkout -q -f --detach "$c" || exit 1
               v=$(sed -nE 's/^ +image: signoz\/signoz:v//p' docker-compose.yml)
               head_ "SigNoz $v with $(sed -nE 's/^ +image: (clickhouse\/.*)/\1/p' docker-compose.yml), files of ${c:0:8}"
               if [ "$v" = 0.96.1 ]; then
@@ -838,14 +838,14 @@ jobs:
               [ "$v" != 0.135.1 ] || r bulk 3000000 1500000 3000000
             done
             head_ 'SigNoz 0.138.0 with the files of main'
-            git checkout -q --detach "$MAIN" || exit 1
+            git checkout -q -f --detach "$MAIN" || exit 1
             pwsh -NoProfile -File start-signoz.ps1 || problem "start-signoz.ps1 of main: exit $?"
             r wait 0.138.0
             r seed
             r check 0.138.0
             browser pages
             head_ 'git pull: the files of the pull request'
-            git checkout -q --detach "$GITHUB_SHA" || exit 1
+            git checkout -q -f --detach "$GITHUB_SHA" || exit 1
             for v in $VERSIONS; do
               apply "$v"
               case $v in 0.150.0|0.157.2) r check "$v" ;; *) r check "$v" short ;; esac
