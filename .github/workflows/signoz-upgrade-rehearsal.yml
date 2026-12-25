@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [crash1, crash2, older, stopping_between, two_back]
+        part: [plain, back]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -139,9 +139,10 @@ jobs:
               return session['data']['accessToken']
 
 
-          def query(kind, spec, request='scalar', minutes=None):
+          def query(kind, spec, request='scalar', minutes=None, window=None):
               state, now = load('state'), int(time.time() * 1000)
-              body = {'schemaVersion': 'v1', 'start': now - minutes * 60000 if minutes else state['t0'], 'end': now,
+              start, end = window or (now - minutes * 60000 if minutes else state['t0'], now)
+              body = {'schemaVersion': 'v1', 'start': start, 'end': end,
                       'requestType': request, 'compositeQuery': {'queries': [{'type': kind, 'spec': {'name': 'A', **spec}}]}}
               return call('POST', '/api/v5/query_range', body, key=state['gate'], ok=None)
 
@@ -173,7 +174,7 @@ jobs:
 
 
           def send(batch, n):
-              state = load('state', {})
+              state, begin = load('state', {}), int(time.time() * 1000)
               for start in range(0, n, 1000):
                   now, many = time.time_ns(), range(start, min(n, start + 1000))
                   resource = {'attributes': attributes(service__name=SERVICE, deployment__environment='rehearsal', host__name='box')}
@@ -203,6 +204,7 @@ jobs:
                       if code != 200:
                           say('BAD', f'sending {path}: {code} {str(answer)[:300]}')
               state.setdefault('sent', {})[batch] = n
+              state.setdefault('when', {})[batch] = begin
               save('state', state)
               say('note', f'sent batch {batch!r}: {n} spans, {n} logs, {n} points of rehearsal.load')
 
@@ -317,12 +319,12 @@ jobs:
               say('note', 'unfinished mutations: ' + clickhouse('SELECT count() FROM system.mutations WHERE NOT is_done'))
 
 
-          def by_api(batch):
+          def by_api(batch, window=None):
               only = {'expression': f"rehearsal.batch = '{batch}'"}
               count = [{'expression': 'count()'}]
               load_now = [{'metricName': 'rehearsal.load', 'timeAggregation': 'latest', 'spaceAggregation': 'sum', 'reduceTo': 'max'}]
-              return [number(query('builder_query', {'signal': 'traces', 'aggregations': count, 'filter': only})),
-                      number(query('builder_query', {'signal': 'logs', 'aggregations': count, 'filter': only})),
+              return [number(query('builder_query', {'signal': 'traces', 'aggregations': count, 'filter': only}, window=window)),
+                      number(query('builder_query', {'signal': 'logs', 'aggregations': count, 'filter': only}, window=window)),
                       number(query('builder_query', {'signal': 'metrics', 'aggregations': load_now, 'filter': only}))]
 
 
@@ -345,6 +347,10 @@ jobs:
                   table = by_table(batch)
                   expect(f'batch {batch!r}, spans, logs and points by the API', api, want)
                   expect(f'batch {batch!r}, spans, logs and points in the tables', table, want)
+                  when = load('state').get('when', {}).get(batch)
+                  if when:
+                      # From 0.150.0 on SigNoz reads other columns when the window begins after that version's migrations.
+                      expect(f'batch {batch!r}, spans and logs by the API in its own two minutes', by_api(batch, (when - 20000, when + 100000))[:2], want[:2])
               if load('state').get('bulk'):
                   want = [0, 0] if 'bulk' in gone else load('state')['bulk']
                   expect('batch bulk, spans and logs by the API', by_api('bulk')[:2], want)
