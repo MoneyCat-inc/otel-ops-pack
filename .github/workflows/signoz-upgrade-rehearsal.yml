@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [stopping, interrupted]
+        part: [ctrl_c]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -219,6 +219,37 @@ jobs:
               before = here()
               send(batch, n)
               say('BAD' if before or here() else 'ok', f'sent {batch!r} while SigNoz was away')
+
+
+          def ctrl_c(text, delay, *command):
+              # Runs a command in a terminal of its own and presses Ctrl+C once, a moment after it has shown this text.
+              import pty
+              import select
+              pid, terminal = pty.fork()
+              if pid == 0:
+                  os.execvp(command[0], command)
+              shown, due, pressed, end, status = b'', None, None, time.time() + 900, None
+              while time.time() < end and status is None:
+                  if select.select([terminal], [], [], 0.1)[0]:
+                      try:
+                          shown += os.read(terminal, 65536)
+                      except OSError:  # the terminal closes with its last program
+                          pass
+                  if due is None and text.encode() in shown:
+                      due = time.time() + float(delay)
+                  if due and not pressed and time.time() >= due:
+                      os.write(terminal, b'\x03')
+                      pressed, end = time.time(), time.time() + 240
+                  done, code = os.waitpid(pid, os.WNOHANG)
+                  status = code if done else None
+              lines = [l for l in re.sub(rb'\x1b\[[0-9;?]*[A-Za-z]', b'', shown).decode(errors='replace').replace('\r', '\n').split('\n') if l.strip()]
+              print('\n'.join(l[:300] for l in lines[-8:]))
+              if pressed is None:
+                  say('BAD', f'never saw {text!r}')
+              elif status is None:
+                  say('BAD', 'the command goes on 240 s after Ctrl+C')
+              else:
+                  say('ok', f'Ctrl+C after {text!r}: the command ended {time.time() - pressed:.0f} s later with {os.waitstatus_to_exitcode(status)}')
 
 
           def stream(batch, longest):
@@ -827,6 +858,8 @@ jobs:
               plain = [a for a in rest if '=' not in a]
               if what == 'check':
                   check(plain[0], options.get('against'), tuple(options.get('gone', '').split(',')) if options.get('gone') else (), 'short' in plain)
+              elif what == 'ctrl_c':
+                  ctrl_c(*rest)
               elif what in ('send', 'away', 'bulk', 'stream'):
                   {'send': lambda batch, n: send(batch, int(n)), 'away': lambda batch, n: away(batch, int(n)), 'bulk': lambda *n: bulk(*map(int, n)),
                    'stream': lambda batch, n: stream(batch, int(n))}[what](*plain)
@@ -1165,6 +1198,26 @@ jobs:
           }
 
           # power_loss <seconds>: let the migrations work for so long, then kill the script and every container at once. Docker starts anew.
+          ctrl_c() {
+            old_stack short
+            local v text delay
+            for v in $VERSIONS; do
+              # Every version once at another step, the slow migrations in their middle
+              case $v in
+                0.143.0) text='[1/5]' delay=0.5 ;;
+                0.150.0) text='[4/5]' delay=12 ;;
+                0.152.0) text='[5/5]' delay=6 ;;
+                0.156.0) text='[2/5]' delay=2 ;;
+                *) text='[3/5]' delay=0.2 ;;
+              esac
+              head_ "Ctrl+C at $text on the way to $v"
+              r ctrl_c "$text" "$delay" pwsh -NoProfile -File scripts/windows/upgrade-signoz-stack.ps1 -Apply
+              docker ps -a --format '{{.Names}} {{.Image}} {{.Status}}'
+              after_cut "$v"
+              r check "$v" short
+            done
+            r schema every
+          }
           power_loss() {
             local pid
             head_ "power loss, $1 s into the migrations"
