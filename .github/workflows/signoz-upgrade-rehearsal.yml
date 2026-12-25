@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [plain, back]
+        part: [twice]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -1383,6 +1383,35 @@ jobs:
             r check 0.138.0 against=snapshot-0.138.0 "gone=$GONE" short
             apply 0.143.0
             r check 0.143.0 against=snapshot-0.143.0 "gone=$GONE" short
+          }
+
+          # Two migrators at once: the window was closed, its migrator goes on, and the next run starts another one too early
+          migrators() { docker ps --format '{{.Names}} {{.Status}}' | grep migrator-run; }
+          twice() {
+            old_stack short
+            r bulk 3000000 1500000 3000000
+            local v pid folder files
+            for v in $VERSIONS; do
+              head_ "two migrators of $v at once"
+              : >"$REHEARSAL/cut.txt"
+              setsid pwsh -NoProfile -File scripts/windows/upgrade-signoz-stack.ps1 -Apply >"$REHEARSAL/cut.txt" 2>&1 &
+              pid=$!
+              until migrators >/dev/null || ! kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+              kill -9 -- "-$pid" 2>/dev/null
+              tail -1 "$REHEARSAL/cut.txt"
+              folder=$(find backups/signoz-upgrade -maxdepth 1 -type d -name '*-from-*' | sort | tail -1)
+              files=(-f docker-compose.yml)
+              [ ! -e "$folder/docker-compose.$v.yml" ] || files+=(-f "$folder/docker-compose.$v.yml")
+              docker compose "${files[@]}" run --rm signoz-telemetrystore-migrator >"$REHEARSAL/second.txt" 2>&1 &
+              pid=$!
+              while kill -0 "$pid" 2>/dev/null; do echo "note at work: $(migrators | tr '\n' ',')"; sleep 1; done
+              wait "$pid"; echo "note the second migrator ended with $?; still at work: $(migrators | tr '\n' ',')"
+              grep -iE 'error|fatal|panic' "$REHEARSAL/second.txt" | cut -c1-400 | head -5
+              while migrators >/dev/null; do sleep 0.5; done
+              after_cut "$v"
+              r check "$v" short
+            done
+            r schema every
           }
 
           # Can the pipeline check fail at all? The same check, but nothing listens where it sends its test span.
