@@ -424,6 +424,8 @@ describe('with a stand-in docker', { concurrency: 4, timeout: 300_000 }, () => {
     const { code, text } = await box.script(UPGRADE);
     assert.equal(code, 0, text);
     assert.deepEqual(waysBack(text), [['0.138.0', '20260102-000000-from-0.138.0']]);
+    // Once 0.150.0 has changed the tables, that way needs more than the folder, so the same plan has to say it.
+    assert.match(text, / Before 0\.150\.0: .* 0\.138\.0 cannot .* copy of the ClickHouse and ZooKeeper volumes/);
     assert.deepEqual(box.writes(), []);
   });
 

@@ -21,7 +21,7 @@
       "collector": "0.144.15",
       "requiredStop": true,
       "guide": "https://signoz.io/docs/operate/migration/upgrade-0-150/",
-      "before": "This start rewrites every alert rule to the v2alpha1 schema.",
+      "before": "This start rewrites every alert rule to the v2alpha1 schema. It also changes tables in ClickHouse, and 0.138.0 cannot search traces by attribute in the changed ones: to be able to go back that far, keep a copy of the ClickHouse and ZooKeeper volumes from before this start.",
       "after": "Open Alerts: every rule should still be listed. A rule without a channel used to notify all of them; now it notifies none, so give it one."
     },
     {
