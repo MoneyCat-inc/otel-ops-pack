@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [straight, older]
+        part: [far]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -993,6 +993,30 @@ jobs:
               apply "$v"
               r check "$v" "against=snapshot-$v" short
               current=$v
+            done
+          }
+
+          # Back over all versions at once: SigNoz gets its oldest metastore back, ClickHouse stays as the newest version left it.
+          far() {
+            old_stack short
+            local v
+            for v in $VERSIONS; do
+              apply "$v"
+              r check "$v" short
+            done
+            way_back 0.138.0 "$(folder_from 0.138.0)"
+            r check 0.138.0 against=snapshot-0.138.0
+            head_ 'the plan after the way back'
+            upgrade | tee "$REHEARSAL/plan.txt"
+            grep -qF '  0.143.0 with collector' "$REHEARSAL/plan.txt" && echo 'ok   the plan lists 0.143.0 again' || problem 'the plan does not list 0.143.0'
+            for v in $VERSIONS; do
+              apply "$v"
+              r check "$v" "against=snapshot-$v" short
+            done
+            # and once more, one version after the other
+            for v in 0.156.0 0.152.0 0.150.0 0.143.0 0.138.0; do
+              way_back "$v" "$(upgrade | sed -nE 's/.*-Restore "([^"]+)".*/\1/p')"
+              r check "$v" "against=snapshot-$v" short
             done
           }
 
