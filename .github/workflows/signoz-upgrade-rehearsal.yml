@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [hurry]
+        part: [locked, locked_new]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -1486,6 +1486,86 @@ jobs:
             r schema
             apply 0.143.0
             r check 0.143.0 "gone=$GONE" short
+          }
+
+          # At every start SigNoz puts a lock into its own database for a moment. Stopped in that moment, it leaves the lock there and never starts again.
+          UNLOCK="import sqlite3; c = sqlite3.connect('/data/signoz.db'); print(c.execute('delete from migration_lock').rowcount); c.commit()"
+          unlock() { docker run --rm -v otel_signoz_data:/data python:3-alpine python -c "$UNLOCK"; }
+          in_db() { docker run --rm -v otel_signoz_data:/data python:3-alpine python -c "import sqlite3; c = sqlite3.connect('/data/signoz.db'); print(c.execute(\"$1\").fetchall()); c.commit()"; }
+
+          # tries <kill or stop>: SigNoz ended 0.1 to 3 seconds after its start, 30 times
+          tries() {
+            local i at=
+            for i in $(seq 30); do
+              docker start signoz >/dev/null
+              sleep "$(awk "BEGIN { print $i / 10 }")"
+              docker "$1" signoz >/dev/null
+              if [ "$(unlock)" = 1 ]; then at="$at $i"; LAST=$i; fi
+            done
+            echo "note docker $1: the lock stayed $(echo $at | wc -w) times out of 30, after these tenths of a second: $at"
+          }
+
+          leave_lock() {
+            local i
+            docker stop signoz >/dev/null
+            if [ -n "$LAST" ]; then
+              for i in $(seq 30); do
+                docker start signoz >/dev/null
+                sleep "$(awk "BEGIN { print $LAST / 10 }")"
+                docker kill signoz >/dev/null
+                [ "$(in_db 'select count(*) from migration_lock')" = '[(1,)]' ] && { echo "note a real lock, in try $i"; break; }
+              done
+            fi
+            [ "$(in_db 'select count(*) from migration_lock')" = '[(1,)]' ] || { echo 'note no real lock, so one by hand'; in_db "insert into migration_lock (table_name) values ('migration')"; }
+            in_db 'select * from migration_lock'
+          }
+
+          locked() {
+            old_stack short
+            docker pull -q python:3-alpine
+            LAST=
+            head_ 'SigNoz 0.138.0 ended in the first three seconds of its start'
+            tries kill
+            tries stop
+            docker compose start || problem 'docker compose start'
+            r wait 0.138.0
+            apply 0.143.0
+            r check 0.143.0 short
+            head_ 'the lock stays'
+            leave_lock
+            docker compose start && problem 'it started all the same' || echo "ok   docker compose start ended with an error"
+            head_ 'the plan and the next run'
+            upgrade
+            upgrade -Apply; echo "note exit $?"
+            head_ 'the way out: the log, then three commands'
+            docker logs --since 10m signoz 2>&1 | grep 'migrations table is already locked' | tail -1 | cut -c1-300
+            docker compose stop signoz || problem 'stop'
+            [ "$(unlock)" = 1 ] && echo 'ok   it printed 1' || problem 'it did not print 1'
+            docker compose start || problem 'docker compose start'
+            sleep 60
+            upgrade
+            r check 0.143.0 against=snapshot-0.143.0 short
+            apply 0.150.0
+            r check 0.150.0 short
+          }
+
+          # The same lock, left by a new version at its first start: what the steps say for a run that was cut off (the way back, then the run again)
+          locked_new() {
+            old_stack short
+            docker pull -q python:3-alpine
+            LAST=
+            apply 0.143.0
+            r check 0.143.0 short
+            apply 0.150.0
+            r check 0.150.0 short
+            head_ 'the new version leaves the lock'
+            leave_lock
+            docker compose start && problem 'it started all the same' || echo "ok   docker compose start ended with an error"
+            upgrade
+            way_back 0.143.0 "$(folder_from 0.143.0)"
+            r check 0.143.0 against=snapshot-0.143.0 short
+            apply 0.150.0
+            r check 0.150.0 against=snapshot-0.150.0 short
           }
 
           # Two migrators at once: the window was closed, its migrator goes on, and the next run starts another one too early
