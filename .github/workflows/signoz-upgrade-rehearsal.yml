@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [crash3, third]
+        part: [hurry]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -1307,6 +1307,7 @@ jobs:
 
           # The copy of step 3 and the last resort, cut off in their middle and then done again as the steps say
           FOUR='signoz-otel-collector signoz signoz-clickhouse signoz-zookeeper'
+          FIVE="signoz-telemetrystore-migrator $FOUR"
           ARCHIVE=clickhouse-and-zookeeper.pre-signoz-0.157.tgz
           PACK=(run --rm -v otel_clickhouse_data:/from/clickhouse:ro -v otel_signoz_zookeeper_data:/from/zookeeper:ro -v "$PWD/backups:/to" alpine tar czf "/to/$ARCHIVE" -C /from .)
           UNPACK=(run --rm -v otel_clickhouse_data:/to/clickhouse -v otel_signoz_zookeeper_data:/to/zookeeper -v "$PWD/backups:/from:ro" alpine sh -c
@@ -1346,7 +1347,7 @@ jobs:
 
           last_resort() {
             head_ 'the last resort, all three commands'
-            docker compose stop $FOUR || problem 'stop'
+            docker compose stop $FIVE || problem 'stop'
             docker "${UNPACK[@]}" || problem 'unpacking the archive'
             GONE=$(batches | grep -vxFf "$REHEARSAL/packed.txt" | paste -sd,)
             way_back 0.138.0 "$1"
@@ -1443,6 +1444,46 @@ jobs:
               fi
               last_resort "$folder"
             done
+            apply 0.143.0
+            r check 0.143.0 "gone=$GONE" short
+          }
+
+          # A restart of the PC in the middle of the last resort, and the script for the sign-in on what is left then: first after a cut in
+          # the second command (half of the volumes unpacked), then in the third, with all three typed again while the newer migrator works.
+          hurry() {
+            old_stack short
+            r bulk 2000000 1000000 2000000
+            copy_volumes
+            batches >"$REHEARSAL/packed.txt"
+            r wait 0.138.0
+            apply 0.143.0
+            apply 0.150.0
+            r check 0.150.0 short
+            cut_docker 0.3 'Docker stopped' 'the last resort,' "${UNPACK[@]}"
+            head_ 'the PC is up again: the script for the sign-in'
+            timeout 400 pwsh -NoProfile -File scripts/windows/ensure-signoz-stack.ps1; echo "note ensure-signoz-stack.ps1 ended with $?"
+            docker ps -a --format '{{.Names}} {{.Image}} {{.Status}}'
+            last_resort "$(folder_from 0.138.0)"
+            apply 0.143.0
+            apply 0.150.0
+            local folder i pid
+            folder=$(folder_from 0.138.0)
+            head_ 'the last resort, its first two commands'
+            docker compose stop $FIVE || problem 'stop'
+            docker "${UNPACK[@]}" || problem 'unpacking the archive'
+            DELAY=0.3 cut_off '[1/4]' 'Docker stopped' -Restore "$folder"
+            head_ 'the PC is up again: the script for the sign-in, and nobody waits for it'
+            pwsh -NoProfile -File scripts/windows/ensure-signoz-stack.ps1 >"$REHEARSAL/ensure.txt" 2>&1 &
+            pid=$!
+            for i in $(seq 600); do docker ps --format '{{.Names}}' | grep -qx signoz-telemetrystore-migrator && break; sleep 0.2; done
+            sleep 8
+            docker ps --format '{{.Names}} {{.Image}}' | grep '^signoz-telemetrystore-migrator ' && echo 'ok   the newer migrator is at work' || problem 'the newer migrator was not at work'
+            last_resort "$folder"
+            wait "$pid"
+            echo "note ensure-signoz-stack.ps1 ended with $?"
+            tail -6 "$REHEARSAL/ensure.txt" | cut -c1-200
+            docker ps -a --format '{{.Names}} {{.Image}} {{.Status}}'
+            r schema
             apply 0.143.0
             r check 0.143.0 "gone=$GONE" short
           }
