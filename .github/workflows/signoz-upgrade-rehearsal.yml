@@ -1,0 +1,828 @@
+# Throwaway: rehearses the SigNoz upgrade of this branch on GitHub's machines, with made-up data.
+# It is not meant for main. It reads nothing but this repository and writes nothing outside its machine.
+name: SigNoz upgrade rehearsal
+
+on:
+  push:
+    branches: [rehearsal/signoz-0-157]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: signoz-upgrade-rehearsal
+  cancel-in-progress: true
+
+jobs:
+  rehearse:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [straight, back, interrupted, fresh]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The folder's name becomes the compose project's name, so the volumes are called otel_...
+          path: otel
+          fetch-depth: 50
+          persist-credentials: false
+      - name: Write the two helper programs
+        run: |
+          cat >"$RUNNER_TEMP/r.py" <<'END_OF_PYTHON'
+          #!/usr/bin/env python3
+          # Fills a throwaway SigNoz with made-up data and compares it after every run of the upgrade script.
+          import copy
+          import http.server
+          import json
+          import os
+          import pathlib
+          import re
+          import secrets
+          import shutil
+          import sqlite3
+          import subprocess
+          import sys
+          import time
+          import traceback
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from collections import Counter
+
+          BASE = os.environ.get('REHEARSAL_BASE', 'http://127.0.0.1:8080')
+          OTLP = os.environ.get('REHEARSAL_OTLP', 'http://127.0.0.1:4318')
+          if os.environ.get('GITHUB_ACTIONS') != 'true' and not {'REHEARSAL_BASE', 'REHEARSAL_OTLP'} <= set(os.environ):
+              sys.exit('This writes made-up data into SigNoz, so it only runs on a throwaway machine.')
+          HOME = pathlib.Path(os.environ['REHEARSAL'])
+          ADMIN, VIEWER, SERVICE = 'admin@rehearsal.example', 'viewer@rehearsal.example', 'rehearsal-shop'
+          SQL_GOOD = ('SELECT toStartOfInterval(timestamp, INTERVAL 1 MINUTE) AS ts, toFloat64(count()) AS value '
+                      'FROM signoz_traces.distributed_signoz_index_v3 WHERE timestamp > now() - INTERVAL 1 DAY '
+                      'AND ts_bucket_start > toUnixTimestamp(now() - INTERVAL 1 DAY) GROUP BY ts ORDER BY ts')
+          # ClickHouse's own tables: SigNoz warns about such a query from 0.152.0 on and refuses it from 0.156.0 on.
+          SQL_REFUSED = 'SELECT now() AS ts, toFloat64(count()) AS value FROM system.parts WHERE active'
+          PROMQL = '{"rehearsal.load"}'
+          bad = 0
+
+
+          def say(state, text):
+              global bad
+              bad += state == 'BAD'
+              print(f'{state:4} {text}', flush=True)
+
+
+          def expect(text, got, want):
+              fine = got in want if isinstance(want, (set, tuple)) else got == want
+              say('ok' if fine else 'BAD', f'{text}: {got}' + ('' if fine else f' (expected {want})'))
+
+
+          def stage(what, *arguments):
+              # One failing look must not hide the others.
+              try:
+                  return what(*arguments)
+              except Exception:  # pylint: disable=broad-except
+                  say('BAD', f'{what.__name__}: {" / ".join(traceback.format_exc().strip().splitlines()[-3:])[:900]}')
+                  return None
+
+
+          def load(name, default=None):
+              file = HOME / f'{name}.json'
+              return json.loads(file.read_text()) if file.exists() else default
+
+
+          def save(name, value):
+              (HOME / f'{name}.json').write_text(json.dumps(value, indent=1, sort_keys=True))
+
+
+          def call(method, path, body=None, token=None, key=None, ok=(200, 201, 204), base=None):
+              head = {'Content-Type': 'application/json'}
+              if token:
+                  head['Authorization'] = f'Bearer {token}'
+              if key:
+                  head['SIGNOZ-API-KEY'] = key
+              data = None if body is None else json.dumps(body).encode()
+              try:
+                  with urllib.request.urlopen(urllib.request.Request((base or BASE) + path, data, head, method=method), timeout=60) as r:
+                      code, text = r.status, r.read().decode()
+              except urllib.error.HTTPError as e:
+                  code, text = e.code, e.read().decode()
+              except OSError as e:
+                  code, text = 0, str(e)
+              if ok and code not in ok:
+                  say('BAD', f'{method} {path}: {code} {text[:900]}')
+              try:
+                  return code, json.loads(text) if text else None
+              except ValueError:
+                  return code, text
+
+
+          def run(*command):
+              p = subprocess.run(command, capture_output=True, text=True, errors='replace')
+              return (p.stdout + p.stderr).strip()
+
+
+          def clickhouse(sql):
+              return run('docker', 'exec', 'signoz-clickhouse', 'clickhouse-client', '--query', sql)
+
+
+          # ---------------------------------------------------------------------------------- sign-in, queries
+
+          def sign_in(email, password):
+              who = urllib.parse.urlencode({'email': email, 'ref': BASE})
+              _, context = call('GET', f'/api/v2/sessions/context?{who}')
+              org = context['data']['orgs'][0]['id']
+              _, session = call('POST', '/api/v2/sessions/email_password', {'email': email, 'password': password, 'orgId': org})
+              return session['data']['accessToken']
+
+
+          def query(kind, spec, request='scalar', minutes=None):
+              state, now = load('state'), int(time.time() * 1000)
+              body = {'schemaVersion': 'v1', 'start': now - minutes * 60000 if minutes else state['t0'], 'end': now,
+                      'requestType': request, 'compositeQuery': {'queries': [{'type': kind, 'spec': {'name': 'A', **spec}}]}}
+              return call('POST', '/api/v5/query_range', body, key=state['gate'], ok=None)
+
+
+          def number(answer):
+              code, body = answer
+              try:
+                  rows = [row for result in body['data']['data']['results'] for row in result['data'] or []]
+                  return int(sum(row[-1] for row in rows))
+              except (KeyError, TypeError, IndexError, ValueError):
+                  return f'{code} {json.dumps(body)[:400]}'
+
+
+          def points(answer):
+              code, body = answer
+              try:
+                  series = [s for r in body['data']['data']['results'] for a in r['aggregations'] or [] for s in a['series'] or []]
+                  return f'{code}, {sum(len(s["values"]) for s in series)} points' if series else f'{code}, no data'
+              except (KeyError, TypeError):
+                  message = ((body or {}).get('error') or {}) if isinstance(body, dict) else {}
+                  return f'{code} {message.get("message", str(body)[:300])}'
+
+
+          # ------------------------------------------------------------------------------------------ telemetry
+
+          def attributes(**pairs):
+              return [{'key': k.replace('__', '.'), 'value': {'stringValue': v} if isinstance(v, str) else {'intValue': str(v)}}
+                      for k, v in pairs.items()]
+
+
+          def send(batch, n):
+              state = load('state', {})
+              for start in range(0, n, 1000):
+                  now, many = time.time_ns(), range(start, min(n, start + 1000))
+                  resource = {'attributes': attributes(service__name=SERVICE, deployment__environment='rehearsal', host__name='box')}
+                  scope = {'name': 'rehearsal'}
+                  spans = [{'traceId': secrets.token_hex(16), 'spanId': secrets.token_hex(8), 'name': 'GET /orders', 'kind': 2,
+                            'startTimeUnixNano': str(now - 10**8 - i), 'endTimeUnixNano': str(now - i),
+                            'status': {'code': 1 if i % 10 else 2},
+                            'attributes': attributes(rehearsal__batch=batch, http__request__method='GET',
+                                                     http__response__status_code=200 if i % 10 else 500)} for i in many]
+                  logs = [{'timeUnixNano': str(now - i), 'observedTimeUnixNano': str(now), 'severityNumber': 9 if i % 10 else 17,
+                           'severityText': 'INFO' if i % 10 else 'ERROR', 'body': {'stringValue': f'order {i} {secrets.token_hex(24)}'},
+                           'attributes': attributes(rehearsal__batch=batch, order=i)} for i in many]
+                  load_points = [{'timeUnixNano': str(now), 'asInt': '1', 'attributes': attributes(rehearsal__batch=batch, point=str(i))}
+                                 for i in many]
+                  orders = [{'startTimeUnixNano': str(now - 10**10), 'timeUnixNano': str(now), 'asInt': str(n),
+                             'attributes': attributes(rehearsal__batch=batch)}]
+                  spent = [{'startTimeUnixNano': str(now - 10**10), 'timeUnixNano': str(now), 'count': '3', 'sum': 1.5,
+                            'bucketCounts': ['1', '1', '1'], 'explicitBounds': [0.1, 1], 'attributes': attributes(rehearsal__batch=batch)}]
+                  metrics = [{'name': 'rehearsal.load', 'gauge': {'dataPoints': load_points}},
+                             {'name': 'rehearsal.orders', 'sum': {'aggregationTemporality': 2, 'isMonotonic': True, 'dataPoints': orders}},
+                             {'name': 'rehearsal.duration', 'unit': 's', 'histogram': {'aggregationTemporality': 2, 'dataPoints': spent}}]
+                  for path, body in (
+                          ('/v1/traces', {'resourceSpans': [{'resource': resource, 'scopeSpans': [{'scope': scope, 'spans': spans}]}]}),
+                          ('/v1/logs', {'resourceLogs': [{'resource': resource, 'scopeLogs': [{'scope': scope, 'logRecords': logs}]}]}),
+                          ('/v1/metrics', {'resourceMetrics': [{'resource': resource, 'scopeMetrics': [{'scope': scope, 'metrics': metrics}]}]})):
+                      code, answer = call('POST', path, body, base=OTLP, ok=None)
+                      if code != 200:
+                          say('BAD', f'sending {path}: {code} {str(answer)[:300]}')
+              state.setdefault('sent', {})[batch] = n
+              save('state', state)
+              say('note', f'sent batch {batch!r}: {n} spans, {n} logs, {n} points of rehearsal.load')
+
+
+          def by_api(batch):
+              only = {'expression': f"rehearsal.batch = '{batch}'"}
+              count = [{'expression': 'count()'}]
+              load_now = [{'metricName': 'rehearsal.load', 'timeAggregation': 'latest', 'spaceAggregation': 'sum', 'reduceTo': 'max'}]
+              return [number(query('builder_query', {'signal': 'traces', 'aggregations': count, 'filter': only})),
+                      number(query('builder_query', {'signal': 'logs', 'aggregations': count, 'filter': only})),
+                      number(query('builder_query', {'signal': 'metrics', 'aggregations': load_now, 'filter': only}))]
+
+
+          def by_table(batch):
+              where = f"attributes_string['rehearsal.batch'] = '{batch}'"
+              series = f"SELECT fingerprint FROM signoz_metrics.distributed_time_series_v4 WHERE metric_name = 'rehearsal.load' AND JSONExtractString(labels, 'rehearsal.batch') = '{batch}'"
+              got = [clickhouse(f'SELECT count() FROM signoz_traces.distributed_signoz_index_v3 WHERE {where}'),
+                     clickhouse(f'SELECT count() FROM signoz_logs.distributed_logs_v2 WHERE {where}'),
+                     clickhouse(f"SELECT count() FROM signoz_metrics.distributed_samples_v4 WHERE metric_name = 'rehearsal.load' AND fingerprint IN ({series})")]
+              return [int(g) if g.isdigit() else g[:300] for g in got]
+
+
+          def telemetry(gone=()):
+              # Every batch that was ever sent: how much of it does SigNoz answer, how much do the tables hold?
+              for batch, n in load('state')['sent'].items():
+                  want = [0, 0, 0] if batch in gone else [n, n, n]
+                  end = time.time() + 90
+                  while (api := by_api(batch)) != want and time.time() < end:
+                      time.sleep(3)
+                  table = by_table(batch)
+                  expect(f'batch {batch!r}, spans, logs and points by the API', api, want)
+                  expect(f'batch {batch!r}, spans, logs and points in the tables', table, want)
+
+
+          # ------------------------------------------------------------------------------- users, rules, dashboards
+
+          def rule(name, alert_type, query_type, spec, channels=(), rule_type='threshold_rule', **more):
+              kinds = {'builder': 'builder_query', 'clickhouse_sql': 'clickhouse_sql', 'promql': 'promql'}
+              body = {'alert': name, 'alertType': alert_type, 'ruleType': rule_type, 'version': 'v5', 'evalWindow': '5m0s',
+                      'frequency': '15s', 'labels': {'severity': 'warning'}, 'annotations': {'summary': name, 'description': name},
+                      'condition': {'op': '1', 'target': 0, 'matchType': '1', 'selectedQueryName': 'A',
+                                    'compositeQuery': {'queryType': query_type, 'panelType': 'graph',
+                                                       'queries': [{'type': kinds[query_type], 'spec': {'name': 'A', **spec}}]}}}
+              if channels:
+                  body['preferredChannels'] = list(channels)
+              body.update(more)
+              return body
+
+
+          def rules():
+              by_batch = [{'name': 'rehearsal.batch', 'fieldContext': 'attribute'}]
+              count = [{'expression': 'count()'}]
+              new_form = rule('two thresholds', 'TRACES_BASED_ALERT', 'builder', {'signal': 'traces', 'aggregations': count})
+              for old in ('evalWindow', 'frequency'):
+                  del new_form[old]
+              for old in ('op', 'target', 'matchType'):
+                  del new_form['condition'][old]
+              new_form['condition']['thresholds'] = {'kind': 'basic', 'spec': [
+                  {'name': n, 'target': t, 'matchType': '1', 'op': '1', 'channels': ['rehearsal hook']} for n, t in (('critical', 10**9), ('warning', 10**8))]}
+              new_form.update(schemaVersion='v2alpha1', evaluation={'kind': 'rolling', 'spec': {'evalWindow': '5m0s', 'frequency': '15s'}},
+                              notificationSettings={'groupBy': [], 'usePolicy': False, 'renotify': {'enabled': False, 'interval': '30m', 'alertStates': []}})
+              return [
+                  rule('spans arrive', 'TRACES_BASED_ALERT', 'builder', {'signal': 'traces', 'aggregations': count, 'groupBy': by_batch}, ['rehearsal hook']),
+                  rule('errors without a channel', 'LOGS_BASED_ALERT', 'builder',
+                       {'signal': 'logs', 'aggregations': count, 'groupBy': by_batch, 'filter': {'expression': "severity_text = 'ERROR'"}}),
+                  rule('spans by SQL', 'TRACES_BASED_ALERT', 'clickhouse_sql', {'query': SQL_GOOD}, ['rehearsal hook']),
+                  rule('parts by SQL', 'METRIC_BASED_ALERT', 'clickhouse_sql', {'query': SQL_REFUSED}, ['rehearsal hook']),
+                  rule('load by PromQL', 'METRIC_BASED_ALERT', 'promql', {'query': PROMQL}, ['rehearsal hook'], 'promql_rule'),
+                  rule('switched off', 'METRIC_BASED_ALERT', 'builder',
+                       {'signal': 'metrics', 'aggregations': [{'metricName': 'rehearsal.load', 'timeAggregation': 'avg', 'spaceAggregation': 'sum'}]},
+                       ['rehearsal hook', 'rehearsal teams'], disabled=True),
+                  new_form]
+
+
+          def register():
+              password = secrets.token_urlsafe(18) + 'aA1$'
+              print(f'::add-mask::{password}')
+              call('POST', '/api/v1/register', {'name': 'admin', 'orgName': '', 'email': ADMIN, 'password': password})
+              token = sign_in(ADMIN, password)
+              found = {r['name']: r['id'] for r in call('GET', '/api/v1/roles', token=token)[1]['data']}
+              state = load('state', {})
+              state.update(t0=int(time.time() * 1000) - 60000, password=password, token=token)
+              for name, role in (('gate', 'signoz-viewer'), ('robot', 'signoz-admin')):
+                  account = call('POST', '/api/v1/service_accounts', {'name': name}, token)[1]['data']['id']
+                  call('POST', '/api/v1/service_account_roles', {'serviceAccountId': account, 'roleId': found[role]}, token)
+                  state[name] = call('POST', f'/api/v1/service_accounts/{account}/keys', {'name': 'first', 'expiresAt': 0}, token)[1]['data']['key']
+                  print(f'::add-mask::{state[name]}')
+              user = call('POST', '/api/v2/users', {'email': VIEWER, 'displayName': 'viewer', 'userRoles': [{'id': found['signoz-viewer']}]}, token)[1]['data']['id']
+              reset = call('PUT', f'/api/v2/users/{user}/reset_password_tokens', None, token)[1]['data']['token']
+              call('POST', '/api/v2/factor_password/reset', {'password': password, 'token': reset})
+              save('state', state)
+              say('note', 'made two users and two service accounts with a key each')
+              return token
+
+
+          def seed():
+              token, hook = register(), os.environ['HOOK']
+              call('POST', '/api/v1/channels', {'name': 'rehearsal hook', 'webhook_configs': [{'url': f'{hook}/named', 'send_resolved': True}]}, token)
+              call('POST', '/api/v1/channels', {'name': 'rehearsal teams', 'msteamsv2_configs': [{'webhook_url': f'{hook}/teams', 'send_resolved': True}]}, token)
+              for body in rules():
+                  call('POST', '/api/v1/rules', body, token)
+              # SigNoz's own test dashboard of that version, with every kind of panel and query
+              with urllib.request.urlopen('https://raw.githubusercontent.com/SigNoz/signoz/v0.138.0/pkg/types/dashboardtypes/testdata/perses.json', timeout=60) as r:
+                  spec = json.loads(r.read())
+              refused = copy.deepcopy(spec)
+              for panel in refused['panels'].values():
+                  for q in panel['spec'].get('queries') or []:
+                      if q['spec']['plugin']['kind'] == 'signoz/ClickHouseSQL':
+                          q['spec']['plugin']['spec']['query'] = SQL_REFUSED
+              refused['display'] = {'name': 'Rehearsal: a query that later versions refuse'}
+              for name, body in (('rehearsal-all-panels', spec), ('rehearsal-refused-sql', refused)):
+                  call('POST', '/api/v2/dashboards', {'schemaVersion': 'v6', 'name': name, 'spec': body, 'tags': [{'key': 'team', 'value': 'rehearsal'}]}, token)
+              say('note', 'made 2 channels, 7 rules (6 of them in the old form) and 2 dashboards')
+
+
+          def listed(token, *routes):
+              # The list of the first route that this version has. An unknown address answers with the web page or 404.
+              for path, name in routes:
+                  code, body = call('GET', path, token=token, ok=None)
+                  if code == 200 and isinstance(body, dict) and 'data' in body:
+                      data = body['data']
+                      return path, (data.get(name) or [] if isinstance(data, dict) else data or [])
+              say('BAD', f'none of {[r[0] for r in routes]} answers')
+              return '', []
+
+
+          def snapshot(token):
+              seen, routes = {}, []
+
+              def take(part, *candidates):
+                  route, found = listed(token, *candidates)
+                  routes.append(route.split('?')[0])
+                  seen[part] = {}
+                  return found
+              for u in take('users', ('/api/v2/users', 'users')):
+                  seen['users'][u['email']] = {k: u.get(k) for k in ('displayName', 'role', 'isRoot', 'status')}
+              for a in take('accounts', ('/api/v1/service_accounts', 'serviceAccounts')):
+                  keys = listed(token, (f"/api/v1/service_accounts/{a['id']}/keys", 'keys'))[1]
+                  roles = listed(token, (f"/api/v1/service_accounts/{a['id']}/roles", 'roles'))[1]
+                  seen['accounts'][a['name']] = {'keys': [[k['name'], k['expiresAt']] for k in keys], 'roles': sorted(r['name'] for r in roles)}
+              for c in take('channels', ('/api/v2/notification_channels?limit=200', 'channels'), ('/api/v1/channels', 'channels')):
+                  seen['channels'][c.get('displayName') or c['name']] = {'kind': c.get('kind') or c.get('type')}
+              for d in take('dashboards', ('/api/v2/dashboards?limit=200', 'dashboards')):
+                  full = call('GET', f"/api/v2/dashboards/{d['id']}", token=token)[1]['data']
+                  seen['dashboards'][d['name']] = {'spec': full.get('spec'), 'schema': full.get('schemaVersion'), 'legacy': d.get('legacy'), 'source': d.get('source')}
+              for item in take('rules', ('/api/v3/rules?limit=200', 'rules'), ('/api/v2/rules', 'rules')):
+                  r = call('GET', f"/api/v2/rules/{item['id']}", token=token)[1]['data']
+                  c = r.get('condition') or {}
+                  old = [{'target': c.get('target'), 'op': c.get('op'), 'matchType': c.get('matchType'), 'channels': r.get('preferredChannels')}]
+                  when = (r.get('evaluation') or {}).get('spec') or {'evalWindow': r.get('evalWindow'), 'frequency': r.get('frequency')}
+                  seen['rules'][r['alert']] = {
+                      'form': r.get('schemaVersion') or 'v1', 'disabled': bool(r.get('disabled')), 'type': r.get('ruleType'), 'when': when,
+                      'thresholds': [[t.get('target'), t.get('op'), t.get('matchType'), t.get('channels') or []] for t in (c.get('thresholds') or {}).get('spec') or old],
+                      'queries': (c.get('compositeQuery') or {}).get('queries'), 'labels': r.get('labels')}
+              say('note', f'read from {", ".join(routes)}')
+              return seen
+
+
+          def leaves(value, path=''):
+              if isinstance(value, dict) and value:
+                  for k in sorted(value):
+                      yield from leaves(value[k], f'{path}.{k}')
+              elif isinstance(value, list) and value:
+                  for i, v in enumerate(value):
+                      yield from leaves(v, f'{path}[{i}]')
+              else:
+                  yield path, value
+
+
+          def compare(old, new):
+              for part, now in sorted(new.items()):
+                  before = old.get(part, {})
+                  for name in sorted(set(before) | set(now)):
+                      if name not in now:
+                          say('BAD', f'{part}: {name!r} is gone')
+                      elif name not in before:
+                          say('note', f'{part}: {name!r} is new')
+                      elif before[name] != now[name]:
+                          a, b = dict(leaves(before[name])), dict(leaves(now[name]))
+                          changed = [f'{k[1:]}: {a.get(k, "-")!r} -> {b.get(k, "-")!r}' for k in sorted(set(a) | set(b)) if a.get(k, '-') != b.get(k, '-')]
+                          say('note', f'{part}: {name!r} changed in {len(changed)} places: {"; ".join(changed[:14])[:1500]}')
+                  same = sum(before.get(name) == now[name] for name in now)
+                  say('ok' if same == len(before) else 'note', f'{part}: {same} of {len(before)} unchanged, {len(now)} now')
+
+
+          # ------------------------------------------------------------------------------------- one full comparison
+
+          def hooks():
+              file = HOME / 'hook.jsonl'
+              return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
+
+
+          def delivered(alert, batch):
+              # The addresses that were told that this rule fires for this batch.
+              return sorted({h['path'] for h in hooks() for a in h['alerts']
+                             if (a.get('alertname') == alert and batch in a.values()) or (alert in a.get('text', '') and batch in a.get('text', ''))})
+
+
+          def alerts(version, batch):
+              end = time.time() + 300
+              while not delivered('spans arrive', batch) and time.time() < end:
+                  time.sleep(3)
+              took = int(300 - (end - time.time()))
+              expect(f'rule with a channel, delivered for {batch!r} after {took} s', delivered('spans arrive', batch), ['/named'])
+              time.sleep(45)
+              say('note', f'rule without a channel, delivered for {batch!r} to: {delivered("errors without a channel", batch)}')
+
+
+          def gate_query():
+              # Word for word what BRAV/SCPT/verify-pipeline.ps1 asks, with its old field names
+              spec = {'signal': 'traces', 'filter': {'expression': f"serviceName = '{SERVICE}'"}, 'limit': 1, 'offset': 0, 'disabled': False,
+                      'selectFields': [{'name': n} for n in ('traceID', 'spanID', 'spanName', 'timestamp')], 'order': [{'key': {'name': 'timestamp'}, 'direction': 'desc'}]}
+              code, body = query('builder_query', spec, 'raw')
+              text = json.dumps(body)
+              say('ok' if code == 200 and '"traceID"' in text else 'BAD', f'the query of the pipeline check: {code}, traceID {"found" if chr(34) + "traceID" + chr(34) in text else "missing: " + text[:500]}')
+
+
+          def rights(state, admin):
+              ghost = '/api/v2/dashboards/0199d3a0-0000-7000-8000-000000000000'
+              for who, key, want in (('the admin', {'token': admin}, (400, 404)), ('the viewer', {'token': sign_in(VIEWER, state['password'])}, (403,)),
+                                     ("the viewer account's key", {'key': state['gate']}, (403,)), ("the admin account's key", {'key': state['robot']}, (400, 404))):
+                  expect(f'{who} deletes a dashboard that does not exist', call('DELETE', ghost, ok=None, **key)[0], want)
+                  expect(f'{who} lists the dashboards', call('GET', '/api/v2/dashboards', ok=None, **key)[0], 200)
+
+
+          def log_of(container, wanted):
+              counted, text = Counter(), run('docker', 'logs', container)
+              for line in text.splitlines():
+                  try:
+                      entry = json.loads(line)
+                  except ValueError:
+                      if re.search(r'\b(ERROR|FATAL|panic|error)\b', line):
+                          counted[re.sub(r'\d+', '#', line)[:230]] += 1
+                      continue
+                  level = str(entry.get('level') or entry.get('severity') or '').upper()
+                  if level in ('WARN', 'WARNING', 'ERROR', 'FATAL', 'PANIC'):
+                      error = entry.get('error') or entry.get('exception.message') or entry.get('err') or (entry.get('exception') or '')
+                      counted[re.sub(r'\d+', '#', f'{level} {entry.get("msg") or entry.get("body") or entry.get("message")} | {str(error)[:170]}')] += 1
+              for line, n in counted.most_common(14):
+                  say('log', f'{container} {n}x {line}')
+              for words in wanted:
+                  hits = [line for line in text.splitlines() if words in line]
+                  say('log', f'{container} {words!r}: {len(hits)}' + (f', last: {hits[-1][:420]}' if hits else ''))
+
+
+          def machine():
+              for name in ('signoz', 'signoz-otel-collector', 'signoz-clickhouse', 'signoz-zookeeper'):
+                  state = run('docker', 'inspect', '--format', '{{.Id}} {{.Config.Image}} {{.State.OOMKilled}} {{.RestartCount}} {{.HostConfig.Memory}}', name).split()
+                  if len(state) != 5:
+                      say('BAD', f'{name}: {" ".join(state)}')
+                      continue
+                  peak = run('cat', f'/sys/fs/cgroup/system.slice/docker-{state[0]}.scope/memory.peak')
+                  peak = f'{int(peak) >> 20} MiB' if peak.isdigit() else peak[:80]
+                  say('ok' if state[2] == 'false' and state[3] == '0' else 'BAD', f'{name}: {state[1]}, out of memory {state[2]}, restarts {state[3]}, memory peak {peak} of {int(state[4]) >> 20} MiB')
+
+
+          def look(token, against, version):
+              old, now = load(against or 'snapshot'), snapshot(token)
+              if old is None:
+                  for part, found in sorted(now.items()):
+                      say('note', f'{part}: {sorted(found)}')
+                  for name, found in sorted(now['rules'].items()):
+                      say('note', f'rule {name!r}: {json.dumps(found)[:700]}')
+              else:
+                  compare(old, now)
+              save('snapshot', now)
+              save(f'snapshot-{version}', now)
+
+
+          def rule_states(token):
+              found = listed(token, ('/api/v3/rules?limit=200', 'rules'), ('/api/v2/rules', 'rules'))[1]
+              say('note', f'rule states: { {r.get("alert"): r.get("state") for r in found} }')
+
+
+          def queries():
+              gate_query()
+              say('note', f'PromQL: {points(query("promql", {"query": PROMQL}, "time_series"))}')
+              say('note', f'ClickHouse SQL on telemetry: {points(query("clickhouse_sql", {"query": SQL_GOOD}, "time_series"))}')
+              say('note', f'ClickHouse SQL on the tables of ClickHouse itself: {points(query("clickhouse_sql", {"query": SQL_REFUSED}, "time_series"))}')
+
+
+          def next_batch(version):
+              used = [b for b in load('state').get('sent', {}) if b.startswith(f'{version}#')]
+              return f'{version}#{len(used) + 1}'
+
+
+          def check(version, against=None, gone=(), short=False):
+              state = load('state')
+              code, body = call('GET', '/api/v1/version', ok=None)
+              expect('version', body.get('version') if isinstance(body, dict) else code, f'v{version}')
+              say('note', f'the session from the last look: {call("GET", "/api/v2/users/me", token=state["token"], ok=None)[0]}')
+              admin = stage(sign_in, ADMIN, state['password'])
+              if admin:
+                  state['token'] = admin
+                  save('state', state)
+                  stage(look, admin, against, version)
+                  stage(rights, state, admin)
+              batch = next_batch(version)
+              stage(send, batch, 200)
+              stage(telemetry, gone)
+              stage(queries)
+              if not short:
+                  stage(alerts, version, batch)
+              stage(rule_states, admin)
+              stage(log_of, 'signoz', ('clickhouse sql is not valid', 'evaluating rule failed', 'migrated rules from v1', 'leaving rule at v1', 'migrating rule as disabled'))
+              stage(log_of, 'signoz-otel-collector', ())
+              stage(machine)
+
+
+          def wait(version):
+              start = time.time()
+              while time.time() < start + 600:
+                  code, body = call('GET', '/api/v1/version', ok=None)
+                  if code == 200 and body.get('version') == f'v{version}' and call('GET', '/api/v1/health', ok=None)[0] == 200:
+                      health = run('docker', 'inspect', '--format', '{{.State.Health.Status}}', 'signoz-otel-collector')
+                      if health == 'healthy':
+                          return say('ok', f'SigNoz {version} and its collector work after {int(time.time() - start)} s')
+                  time.sleep(3)
+              say('BAD', f'SigNoz {version} did not come up: {run("docker", "ps", "-a", "--format", "{{.Names}} {{.Image}} {{.Status}}")}')
+
+
+          def tables(*folders):
+              # What the copies of the metastore hold. A second copy is opened, because opening one changes it.
+              before = {}
+              for folder in folders:
+                  work = HOME / 'db'
+                  shutil.rmtree(work, ignore_errors=True)
+                  shutil.copytree(folder, work)
+                  db = sqlite3.connect(work / 'signoz.db')
+                  expect(f'{folder}: integrity', db.execute('pragma integrity_check').fetchone()[0], 'ok')
+                  names = [r[0] for r in db.execute("select name from sqlite_master where type = 'table' and name not like 'sqlite_%' order by 1")]
+                  now = {n: db.execute(f'select count(*) from "{n}"').fetchone()[0] for n in names}
+                  db.close()
+                  size = sum(f.stat().st_size for f in pathlib.Path(folder).rglob('*') if f.is_file()) >> 10
+                  say('note', f'{len(now)} tables, {sum(now.values())} rows, {size} KiB' + (': ' + ', '.join(
+                      f'{n} {before.get(n, "-")}->{now.get(n, "-")}' for n in sorted(set(before) | set(now)) if before.get(n) != now.get(n)) if before else
+                      ': ' + ', '.join(f'{n} {c}' for n, c in now.items() if c)))
+                  before = now
+
+
+          class Hook(http.server.BaseHTTPRequestHandler):
+              def do_POST(self):
+                  text = self.rfile.read(int(self.headers.get('Content-Length', 0)) or 0)
+                  try:
+                      body = json.loads(text)
+                  except ValueError:
+                      body = {}
+                  entry = {'t': time.time(), 'path': self.path, 'status': body.get('status'), 'alerts': [a.get('labels', {}) for a in body.get('alerts') or []]}
+                  if not entry['alerts']:
+                      entry['alerts'] = [{'text': text.decode(errors='replace')[:2000]}]
+                  with open(HOME / 'hook.jsonl', 'a', encoding='utf-8') as f:
+                      f.write(json.dumps(entry) + '\n')
+                  self.send_response(200)
+                  self.end_headers()
+
+              def log_message(self, *_):
+                  pass
+
+
+          if __name__ == '__main__':
+              what, *rest = sys.argv[1:]
+              if what == 'hook':
+                  http.server.ThreadingHTTPServer(('0.0.0.0', 9099), Hook).serve_forever()
+              options = {a.split('=')[0]: a.split('=', 1)[1] for a in rest if '=' in a}
+              plain = [a for a in rest if '=' not in a]
+              if what == 'check':
+                  check(plain[0], options.get('against'), tuple(options.get('gone', '').split(',')) if options.get('gone') else (), 'short' in plain)
+              elif what == 'send':
+                  send(plain[0], int(plain[1]))
+              else:
+                  {'wait': wait, 'seed': seed, 'register': register, 'tables': tables, 'telemetry': telemetry, 'gate': gate_query, 'machine': machine}[what](*plain)
+              sys.exit(1 if bad else 0)
+          END_OF_PYTHON
+          cat >"$RUNNER_TEMP/part.sh" <<'END_OF_SHELL'
+          #!/usr/bin/env bash
+          # One part of the rehearsal of the SigNoz upgrade, on a throwaway machine with made-up data.
+          set -uo pipefail
+          MAIN=c6d2e3ee319ea0344ea7835ab019f03a045c838c # the files before the upgrade, SigNoz 0.138.0
+          VERSIONS='0.143.0 0.150.0 0.152.0 0.156.0 0.157.2'
+          export REHEARSAL="$RUNNER_TEMP/rehearsal"
+          mkdir -p "$REHEARSAL"
+          failed=0
+          r() { python3 "$RUNNER_TEMP/r.py" "$@" || failed=1; }
+          head_() { printf '\n=== %s | %s\n' "$(date -u +%T)" "$*"; }
+          problem() { echo "BAD  $*"; failed=1; }
+          upgrade() { pwsh -NoProfile -File scripts/windows/upgrade-signoz-stack.ps1 "$@" 2>&1; }
+
+          # Docker Desktop brings docker-compose along; this machine may only have docker compose.
+          command -v docker-compose >/dev/null || {
+            printf '#!/bin/sh\nexec docker compose "$@"\n' | sudo tee /usr/local/bin/docker-compose >/dev/null
+            sudo chmod +x /usr/local/bin/docker-compose
+          }
+          docker version --format 'docker {{.Server.Version}}' && docker compose version && pwsh -v
+
+          old_stack() {
+            head_ 'SigNoz as it was before: the files of main'
+            git checkout -q --detach "$MAIN" || exit 1
+            pwsh -NoProfile -File start-signoz.ps1 || problem "start-signoz.ps1 of main: exit $?"
+            r wait 0.138.0
+            HOOK="http://$(docker network inspect signoz-net --format '{{(index .IPAM.Config 0).Gateway}}'):9099"
+            export HOOK
+            nohup python3 "$RUNNER_TEMP/r.py" hook >"$REHEARSAL/hook.log" 2>&1 &
+            r seed
+            r send before 500
+            r check 0.138.0 "$@"
+            head_ 'git pull: the files of the pull request'
+            git checkout -q --detach "$GITHUB_SHA" || exit 1
+          }
+
+          # Step 4 of the operator's steps: one run. A "does not work as" gets the minute that the steps allow.
+          apply() {
+            local version=$1 try begin code
+            for try in 1 2 3; do
+              head_ "run for $version, try $try"
+              begin=$SECONDS
+              upgrade -Apply | tee "$REHEARSAL/run.txt"
+              code=${PIPESTATUS[0]}
+              echo "exit $code after $((SECONDS - begin)) s"
+              [ "$code" = 0 ] && break
+              grep -q 'The stack does not work as' "$REHEARSAL/run.txt" || break
+              [ "$try" = 2 ] && docker compose start
+              sleep 60
+            done
+            [ "$code" = 0 ] || { problem "the run for $version ended with $code"; docker compose ps -a; docker logs --tail 40 signoz 2>&1 | cut -c1-600; }
+            grep -qF "SigNoz $version runs." "$REHEARSAL/run.txt" || problem "the run did not say that $version runs"
+          }
+
+          folder_from() { find backups/signoz-upgrade -maxdepth 1 -type d -name "*-from-$1" | sort | tail -1; }
+
+          way_back() {
+            local version=$1 folder=$2 begin=$SECONDS code
+            head_ "way back to $version from $folder"
+            upgrade -Restore "$folder" | tee "$REHEARSAL/restore.txt"
+            code=${PIPESTATUS[0]}
+            echo "exit $code after $((SECONDS - begin)) s"
+            [ "$code" = 0 ] || { problem "the way back to $version ended with $code"; docker compose ps -a; docker logs --tail 60 signoz 2>&1 | cut -c1-600; }
+          }
+
+          # Step 3 of the operator's steps, word for word, with this shell's quoting
+          copy_volumes() {
+            head_ 'step 3: copy ClickHouse and ZooKeeper'
+            docker compose stop signoz-otel-collector signoz signoz-clickhouse signoz-zookeeper || problem 'stop'
+            mkdir -p backups
+            docker run --rm -v otel_clickhouse_data:/from/clickhouse:ro -v otel_signoz_zookeeper_data:/from/zookeeper:ro \
+              -v "$PWD/backups:/to" alpine tar czf /to/clickhouse-and-zookeeper.pre-signoz-0.157.tgz -C /from . || problem 'tar'
+            docker compose start || problem 'docker compose start after the copy'
+            ls -l backups
+          }
+
+          guards() {
+            head_ 'the start scripts must refuse the jump'
+            local before after code
+            before=$(docker ps -a --format '{{.ID}} {{.Image}} {{.State}}' | sort)
+            pwsh -NoProfile -File start-signoz.ps1; code=$?
+            after=$(docker ps -a --format '{{.ID}} {{.Image}} {{.State}}' | sort)
+            [ "$code" = 1 ] || problem "start-signoz.ps1 ended with $code instead of 1"
+            [ "$before" = "$after" ] && echo 'ok   the containers are the same as before' || problem 'the containers changed'
+          }
+
+          pipeline_check() {
+            head_ 'step 5: the pipeline check, against SigNoz itself because this machine has no Windows collector'
+            local key
+            key=$(python3 -c 'import json,os;print(json.load(open(os.environ["REHEARSAL"]+"/state.json"))["gate"])')
+            python3 -m venv "$REHEARSAL/venv" && "$REHEARSAL/venv/bin/pip" -q install opentelemetry-sdk opentelemetry-exporter-otlp-proto-http
+            PATH="$REHEARSAL/venv/bin:$PATH" SIGNOZ_API_KEY="$key" BOSSCAT_OTLP_ENDPOINT=http://127.0.0.1:4318 \
+              pwsh -NoProfile -File BRAV/SCPT/verify-pipeline.ps1 -CanaryScriptPath "$PWD/BRAV/SCPT/send_synthetic_otel_simple.py" -OutDir "$REHEARSAL/out" -CanaryWaitSeconds 15 >"$REHEARSAL/pipeline.txt" 2>&1
+            echo "exit $? (the first of its three steps needs the Windows collector and cannot pass here)"
+            grep -E '^\[(verify|api-check)\]|WARNING' "$REHEARSAL/pipeline.txt" | cut -c1-300
+            python3 - <<'PY' || failed=1
+          import json, os, sys
+          s = json.load(open(os.environ['REHEARSAL'] + '/out/gate_verification.json', encoding='utf-8-sig'))['steps']['canary_send']
+          print({k: s[k] for k in ('exit_code', 'log_confirmed', 'api_confirmed', 'api_reason', 'api_mode', 'api_fallback_from', 'api_error', 'status')})
+          fine = s['exit_code'] == 0 and s['api_confirmed'] and s['api_reason'] == 'span_found'
+          print('ok   the canary is found through the API' if fine else 'BAD  the canary is not found through the API')
+          sys.exit(0 if fine else 1)
+          PY
+            head_ 'the health check, with a stand-in for the one Windows command it needs'
+            SIGNOZ_API_KEY="$key" pwsh -NoProfile -Command 'function global:Test-NetConnection { $true }
+              & ./scripts/windows/health-check-otlp.ps1 -ServiceName rehearsal-shop -SigNozUrl http://127.0.0.1:8080 -UseApiProof -LookbackMinutes 60; exit $LASTEXITCODE' 2>&1 | tail -12 | cut -c1-400
+            [ "${PIPESTATUS[0]}" = 0 ] && echo 'ok   health check: exit 0' || problem 'health check'
+          }
+
+          straight() {
+            old_stack
+            guards
+            head_ 'step 2: the plan'
+            upgrade; echo "exit $?"
+            copy_volumes
+            local v
+            for v in $VERSIONS; do
+              apply "$v"
+              [ "$v" = 0.157.2 ] || guards
+              r check "$v"
+            done
+            head_ 'the plan at the end'
+            upgrade; echo "exit $?"
+            pipeline_check
+            head_ 'what the copies of the metastore hold, one after the other'
+            mkdir -p "$REHEARSAL/last" && docker cp signoz:/var/lib/signoz "$REHEARSAL/last"
+            r tables $(find backups/signoz-upgrade -maxdepth 2 -type d -name signoz | sort) "$REHEARSAL/last/signoz"
+
+            head_ 'the last resort: everything back to before the upgrade, with the archive of step 3'
+            docker compose down || problem 'docker compose down'
+            docker run --rm -v otel_clickhouse_data:/to/clickhouse -v otel_signoz_zookeeper_data:/to/zookeeper -v "$PWD/backups:/from:ro" alpine sh -c \
+              'find /to/clickhouse /to/zookeeper -mindepth 1 -delete && tar xzf /from/clickhouse-and-zookeeper.pre-signoz-0.157.tgz -C /to' || problem 'unpacking the archive'
+            way_back 0.138.0 "$(folder_from 0.138.0)"
+            local later
+            later=$(python3 -c 'import json,os;print(",".join(b for b in json.load(open(os.environ["REHEARSAL"]+"/state.json"))["sent"] if b[:7] not in ("before","0.138.0")))')
+            r check 0.138.0 against=snapshot-0.138.0 "gone=$later"
+          }
+
+          back() {
+            old_stack short
+            local v current=0.138.0 folder
+            for v in $VERSIONS; do
+              apply "$v"
+              r check "$v" short
+              folder=$(folder_from "$current")
+              way_back "$current" "$folder"
+              r check "$current" "against=snapshot-$current" short
+              apply "$v"
+              r check "$v" "against=snapshot-$v" short
+              current=$v
+            done
+          }
+
+          # cut <text> <what happens> <script arguments>: stop the script as soon as it has printed the text.
+          cut_off() {
+            local text=$1 what=$2 pid
+            shift 2
+            head_ "cut off at $text: $what"
+            : >"$REHEARSAL/cut.txt"
+            setsid pwsh -NoProfile -File scripts/windows/upgrade-signoz-stack.ps1 "$@" >"$REHEARSAL/cut.txt" 2>&1 &
+            pid=$!
+            until grep -qF -- "$text" "$REHEARSAL/cut.txt" || ! kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+            sleep "${DELAY:-0}"
+            kill -0 "$pid" 2>/dev/null || problem 'the script had already ended'
+            kill -9 -- "-$pid" 2>/dev/null
+            if [ "$what" = 'Docker stopped' ]; then sudo systemctl restart docker; fi
+            sleep 2
+            tail -5 "$REHEARSAL/cut.txt" | cut -c1-300
+            docker ps -a --format '{{.Names}} {{.Image}} {{.Status}}'
+          }
+
+          # The operator's steps for a run that was interrupted, word for word
+          after_cut() {
+            local version=$1 plan="$REHEARSAL/plan.txt" folder
+            head_ 'docker compose start, a minute, the plan'
+            if ! docker compose start; then
+              echo 'It ended with an error: ten minutes in the steps, two here, then once more.'
+              sleep 120
+              docker compose start || echo 'still an error'
+            fi
+            sleep 60
+            upgrade | tee "$plan"
+            if grep -qF "  $version with collector" "$plan"; then
+              echo "DECISION the plan still lists $version: start the run again"
+              apply "$version"
+            elif grep -qF "Right now: SigNoz $version, collector healthy." "$plan"; then
+              echo "DECISION $version is no longer listed and works: the run has worked"
+            else
+              folder=$(sed -nE 's/.*-Restore "([^"]+)".*/\1/p' "$plan")
+              echo "DECISION anything else: the way back with $folder, then the run again"
+              way_back "$(basename "$folder" | sed 's/.*-from-//')" "$folder"
+              apply "$version"
+            fi
+          }
+
+          interrupted() {
+            old_stack short
+            DELAY=3 cut_off '[4/5]' 'the window was closed' -Apply
+            after_cut 0.143.0
+            r check 0.143.0 short
+            DELAY=2 cut_off '[5/5]' 'the window was closed' -Apply
+            after_cut 0.150.0
+            r check 0.150.0 short
+            DELAY=9 cut_off '[5/5]' 'Docker stopped' -Apply
+            after_cut 0.152.0
+            r check 0.152.0 short
+            DELAY=0 cut_off '[3/5]' 'Docker stopped' -Apply
+            after_cut 0.156.0
+            r check 0.156.0 short
+
+            head_ 'docker compose down, then the same command'
+            docker compose down
+            upgrade -Apply; echo "exit $?"
+            r wait 0.156.0
+            DELAY=20 cut_off '[5/5]' 'the window was closed' -Apply
+            after_cut 0.157.2
+            r check 0.157.2 short
+
+            local folder
+            folder=$(folder_from 0.156.0)
+            DELAY=1 cut_off '[3/4]' 'the window was closed' -Restore "$folder"
+            way_back 0.156.0 "$folder"
+            r check 0.156.0 against=snapshot-0.156.0 short
+            apply 0.157.2
+            r check 0.157.2 against=snapshot-0.157.2 short
+          }
+
+          fresh() {
+            git checkout -q --detach "$GITHUB_SHA" || exit 1
+            head_ 'a fresh install with the pins of the pull request'
+            pwsh -NoProfile -File start-signoz.ps1 || problem "start-signoz.ps1: exit $?"
+            r wait 0.157.2
+            r register
+            r send first 500
+            r telemetry
+            r gate
+            pipeline_check
+            head_ 'the plan'
+            upgrade; echo "exit $?"
+            r machine
+            head_ 'the same start script once more'
+            pwsh -NoProfile -File start-signoz.ps1 >"$REHEARSAL/again.txt" 2>&1 || problem "start-signoz.ps1, second time: exit $?"
+            tail -4 "$REHEARSAL/again.txt"
+          }
+
+          "$1"
+          head_ "part $1: $([ "$failed" = 0 ] && echo 'nothing BAD' || echo 'look at the lines that begin with BAD')"
+          exit "$failed"
+          END_OF_SHELL
+      - name: Rehearse
+        working-directory: otel
+        run: bash "$RUNNER_TEMP/part.sh" ${{ matrix.part }}
