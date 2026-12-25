@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [plain, back]
+        part: [crash3, third]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -1252,6 +1252,12 @@ jobs:
                 docker compose start || { sleep 60; docker compose start; } || problem 'docker compose start'
                 sleep 60
                 upgrade | tee "$REHEARSAL/plan.txt"
+                if grep -qF "Right now: SigNoz $v, collector healthy." "$REHEARSAL/plan.txt" && ! grep -qF "  $v with collector" "$REHEARSAL/plan.txt"; then
+                  echo "note the plan no longer lists $v, and it runs: the run has worked"
+                  current=$v
+                  r check "$v" short
+                  continue 2
+                fi
                 grep -qF "  $v with collector" "$REHEARSAL/plan.txt" && echo "ok   the plan still lists $v" || problem "the plan no longer lists $v"
                 r wait "$current"
                 r check "$current" "against=snapshot-$current" short
@@ -1263,7 +1269,8 @@ jobs:
             r schema every
           }
           crash1() { crash '0.143.0:0.4 0.143.0:1.2 0.150.0:2 0.150.0:4.5 0.150.0:7 0.150.0:10 0.150.0:14'; }
-          crash2() { crash '0.152.0:1.5 0.152.0:3 0.152.0:5 0.152.0:7 0.152.0:8.5 0.156.0:0.6 0.157.2:0.6'; }
+          crash2() { crash '0.152.0:1.5 0.152.0:3 0.152.0:5 0.152.0:7'; }
+          crash3() { crash '0.156.0:0.4 0.156.0:1.1 0.157.2:0.4 0.157.2:1.1'; }
 
           # Nothing but the five runs: what the tables look like then is what every other way has to end with.
           plain() {
@@ -1400,6 +1407,42 @@ jobs:
             r check 0.138.0 against=snapshot-0.138.0 short
             head_ 'from here on nothing BAD is expected'
             last_resort "$(folder_from 0.138.0)"
+            apply 0.143.0
+            r check 0.143.0 "gone=$GONE" short
+          }
+
+          # The last resort whose third command is cut off by a restart of the PC. The script for the sign-in then starts the newer
+          # version again, and its migrator changes the tables that the second command has just unpacked. So all three commands again.
+          third() {
+            old_stack short
+            copy_volumes
+            batches >"$REHEARSAL/packed.txt"
+            r wait 0.138.0
+            apply 0.143.0
+            r check 0.143.0 short
+            apply 0.150.0
+            r check 0.150.0 short
+            local folder cut
+            folder=$(folder_from 0.138.0)
+            for cut in '[1/4]:0.3' '[3/4]:0.8' '[4/4]:4'; do
+              head_ 'the last resort, its first two commands'
+              docker compose stop $FOUR || problem 'stop'
+              docker "${UNPACK[@]}" || problem 'unpacking the archive'
+              DELAY=${cut#*:} cut_off "${cut%:*}" 'Docker stopped' -Restore "$folder"
+              head_ 'the PC is up again: the script for the sign-in'
+              pwsh -NoProfile -File scripts/windows/ensure-signoz-stack.ps1 || problem "ensure-signoz-stack.ps1: exit $?"
+              sleep 45
+              docker ps -a --format '{{.Names}} {{.Image}} {{.Status}}'
+              r schema
+              if [ "$cut" = '[1/4]:0.3' ]; then
+                GONE=$(batches | grep -vxFf "$REHEARSAL/packed.txt" | paste -sd,)
+                way_back 0.138.0 "$folder"
+                head_ 'only the third command again: BAD is expected here for the spans by the API'
+                r check 0.138.0 against=snapshot-0.138.0 "gone=$GONE" short
+                head_ 'from here on nothing BAD is expected'
+              fi
+              last_resort "$folder"
+            done
             apply 0.143.0
             r check 0.143.0 "gone=$GONE" short
           }
