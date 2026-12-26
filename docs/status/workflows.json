@@ -357,7 +357,7 @@
     {
       "name": "gate-nightly",
       "path": ".github/workflows/gate-nightly.yml",
-      "size": 10584,
+      "size": 10942,
       "triggers": {
         "issues": false,
         "other": [],

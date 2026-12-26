@@ -175,7 +175,11 @@ jobs:
           }
 
       - name: Create issue on WARN/FAIL
-        if: steps.stack.outputs.stack_available == 'true' && steps.verify.outputs.exit_code != '0'
+        # failure() is needed: GitHub puts success() in front of a condition that names no status
+        # function, and then no red run opens an issue. The exit code doesn't show every red run: it
+        # is 0 when only the API path is broken, and when the check never ran there is none, which
+        # GitHub compares as 0.
+        if: failure() || (success() && steps.stack.outputs.stack_available == 'true' && steps.verify.outputs.exit_code != '0')
         uses: actions/github-script@v9
         with:
           script: |
