@@ -5,8 +5,18 @@ Write-Host "Starting SigNoz Observability Stack..." -ForegroundColor Green
 
 # docker-compose.yml requires SIGNOZ_JWT_SECRET and ships no default (the old default was public).
 # On first start this writes a random value into .env next to the compose file; an existing value
-# is kept. A new value on a host that already runs SigNoz signs every session out (a rotation).
+# is kept. On a host with a SigNoz before 0.143.0 a new value signs every session out (a rotation).
 & (Join-Path $PSScriptRoot 'BRAV/SCPT/security/ensure-signoz-signing-key.ps1') -EnvFile (Join-Path $PSScriptRoot '.env')
+
+# Never change the SigNoz version of existing data here: that is upgrade-signoz-stack.ps1's work.
+$composeFile = Join-Path $PSScriptRoot 'docker-compose.yml'
+Import-Module (Join-Path $PSScriptRoot 'BRAV/SCPT/lib/SignozUpgradePath.psm1') -Force
+try {
+    Confirm-SignozStart -ComposeFile $composeFile
+} catch {
+    Write-Host "STOP: $($_.Exception.Message)" -ForegroundColor Red
+    exit 1
+}
 
 # Start core services
 Write-Host "Starting ZooKeeper and ClickHouse..." -ForegroundColor Yellow
@@ -38,6 +48,10 @@ Write-Host "Schema migration completed!" -ForegroundColor Green
 # Start remaining services
 Write-Host "Starting SigNoz collector and frontend..." -ForegroundColor Yellow
 docker-compose -f docker-compose.yml up -d
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "STOP: the stack did not start. Check the docker compose output above." -ForegroundColor Red
+    exit $LASTEXITCODE
+}
 
 # Wait for services to be healthy
 Write-Host "Waiting for services to be healthy..." -ForegroundColor Yellow

@@ -6,6 +6,9 @@
     restart even with compose restart policies. This script waits for the
     Docker engine, then runs `docker compose up -d` on the repo root stack.
 
+    When the SigNoz data on this host belongs to another version than the pinned one, it starts the
+    containers that exist, unchanged, and logs a WARN with the way to upgrade.
+
     Idempotent: safe to run when already healthy.
 .PARAMETER Register
     Register a logon scheduled task (current user) and exit.
@@ -98,20 +101,31 @@ if ($LASTEXITCODE -ne 0) {
     exit 2
 }
 
+Import-Module (Join-Path $repoRoot 'BRAV/SCPT/lib/SignozUpgradePath.psm1') -Force
+$composeArgs = @('up', '-d')
+try {
+    Confirm-SignozStart -ComposeFile $composeFile
+} catch {
+    Write-EnsureLog "WARN: $($_.Exception.Message)"
+    Write-EnsureLog 'WARN: starting the existing containers unchanged'
+    $composeArgs = @('start')
+}
+
 $before = @(docker ps --filter 'name=signoz' --format '{{.Names}}' 2>$null)
-Write-EnsureLog "Running docker compose up -d ($composeFile); signoz containers running before: $($before.Count)"
+Write-EnsureLog "Running docker compose $composeArgs ($composeFile); signoz containers running before: $($before.Count)"
 Push-Location $repoRoot
 try {
-    docker compose -f $composeFile up -d 2>&1 | ForEach-Object { Write-EnsureLog "  $_" }
+    docker compose -f $composeFile @composeArgs 2>&1 | ForEach-Object { Write-EnsureLog "  $_" }
     $exit = $LASTEXITCODE
 } finally {
     Pop-Location
 }
 
 if ($exit -ne 0) {
-    Write-EnsureLog "ERROR: compose up failed (exit $exit)"
+    Write-EnsureLog "ERROR: compose $composeArgs failed (exit $exit)"
     exit $exit
 }
+try { Save-SignozDataVersion -ComposeFile $composeFile } catch { Write-EnsureLog "WARN: $($_.Exception.Message)" }
 
 $running = @(docker ps --filter 'name=signoz' --format '{{.Names}}' 2>$null)
 $verdict = if ($running.Count -gt $before.Count) { 'started' } else { 'already up' }

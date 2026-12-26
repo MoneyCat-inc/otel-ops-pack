@@ -91,6 +91,10 @@ function Start-SigNozStack {
         # into .env next to the compose file on first start (an existing value is kept).
         $envFile = Join-Path (Split-Path -Parent (Resolve-Path $composeFile)) '.env'
         & (Join-Path $scriptDir 'BRAV/SCPT/security/ensure-signoz-signing-key.ps1') -EnvFile $envFile
+        # Throws when the pinned SigNoz would change the version of existing data.
+        Import-Module (Join-Path $scriptDir 'BRAV/SCPT/lib/SignozUpgradePath.psm1') -Force
+        $composePath = (Resolve-Path $composeFile).Path
+        Confirm-SignozStart -ComposeFile $composePath
         Push-Location $scriptDir
         docker-compose -f $composeFile up -d
         Pop-Location
