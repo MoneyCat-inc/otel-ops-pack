@@ -65,7 +65,7 @@ markupsafe==3.0.3
     #   werkzeug
 mccabe==0.7.0
     # via flake8
-msgpack==1.2.3
+msgpack==1.2.4
     # via locust
 mypy-extensions==1.1.0
     # via black
@@ -75,7 +75,7 @@ packaging==26.3
     #   pytest
 pathspec==1.1.1
     # via black
-platformdirs==4.11.12
+platformdirs==4.16.0
     # via black
 pluggy==1.6.0
     # via pytest
@@ -105,7 +105,7 @@ requests==2.34.2
     #   python-socketio
 simple-websocket==1.1.0
     # via python-engineio
-urllib3==2.8.0
+urllib3==2.8.1
     # via
     #   locust
     #   requests
