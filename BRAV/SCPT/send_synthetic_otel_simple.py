@@ -16,9 +16,9 @@ Environment variables (set by verify-pipeline.ps1):
   OTEL_RESOURCE_ATTRIBUTES             extra resource attributes (parsed best-effort)
 
 Exit codes:
-  0  — span sent and flushed successfully
-  1  — opentelemetry packages missing (soft skip)
-  2  — export error
+  0  — the endpoint took the span
+  1  — opentelemetry packages missing, nothing was sent
+  2  — export error: the endpoint refused the span or did not answer (no TRACE_ID is printed)
 """
 
 import os
@@ -29,11 +29,11 @@ import time
 try:
     from opentelemetry import trace
     from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExportResult
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 except ImportError:
-    # Soft skip — pipeline stays WARN rather than FAIL
+    # Nothing can be sent: verify-pipeline.ps1 counts every exit code but 0 as FAIL
     print("WARN: opentelemetry packages not installed; skipping canary send", file=sys.stderr)
     print('{"attempted": false, "ok": true, "note": "opentelemetry not installed"}')
     sys.exit(1)
@@ -69,8 +69,18 @@ resource_attrs["service.name"] = service_name
 resource = Resource.create(resource_attrs)
 
 # ── tracer provider ───────────────────────────────────────────────────────────
+class CheckedExporter(OTLPSpanExporter):
+    """Keeps the result of the export: the span processor drops it, and a refused span raises nothing."""
+
+    result = None
+
+    def export(self, spans):
+        self.result = super().export(spans)
+        return self.result
+
+
 provider = TracerProvider(resource=resource)
-exporter = OTLPSpanExporter(endpoint=traces_endpoint)
+exporter = CheckedExporter(endpoint=traces_endpoint)
 # SimpleSpanProcessor ensures synchronous export before process exits
 provider.add_span_processor(SimpleSpanProcessor(exporter))
 trace.set_tracer_provider(provider)
@@ -105,11 +115,11 @@ except Exception as exc:
     print(f"ERROR: span export failed: {exc}", file=sys.stderr)
     sys.exit(2)
 
-# ── flush (SimpleSpanProcessor is synchronous; BatchSpanProcessor needs this) ─
-try:
-    provider.force_flush(timeout_millis=10_000)
-except Exception:
-    pass
+# ── was it taken? (SimpleSpanProcessor exported it when the span ended) ───────
+if exporter.result is not SpanExportResult.SUCCESS:
+    print(f"ERROR: {traces_endpoint} did not take the span", file=sys.stderr)
+    print('{"attempted": true, "ok": false}')
+    sys.exit(2)
 
 # ── machine-readable output (parsed by verify-pipeline.ps1) ──────────────────
 print(f"TRACE_ID={trace_id_hex}")
