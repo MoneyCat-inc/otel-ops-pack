@@ -87,7 +87,7 @@ requests==2.34.2
     # via -r requirements.in
 six==1.17.0
     # via python-dateutil
-starlette==1.7.0
+starlette==1.11.2
     # via fastapi
 tritonclient==2.75.0
     # via -r requirements.in
@@ -106,7 +106,7 @@ typing-inspection==0.4.4
     # via
     #   fastapi
     #   pydantic
-urllib3==2.8.0
+urllib3==2.8.1
     # via
     #   geventhttpclient
     #   requests
