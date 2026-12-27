@@ -28,17 +28,26 @@ if (-not (Test-Path $collectorPath)) {
 }
 Write-Host "[setup] OK OTel Collector found: $collectorPath" -ForegroundColor Green
 
+$repoRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+
 # Ensure config directory exists
-$configDir = Join-Path $PSScriptRoot "..\config"
+$configDir = Join-Path $repoRoot "config"
 if (-not (Test-Path $configDir)) {
     New-Item -ItemType Directory -Path $configDir -Force | Out-Null
     Write-Host "[setup] OK Created config directory" -ForegroundColor Green
 }
 
-# Start Docker stack
+# Start Docker stack. start-signoz.ps1 refuses to change the SigNoz version of existing data. It has to
+# run in the repository root, and with PowerShell's default for errors.
 Write-Host "[setup] Starting SigNoz Docker stack..." -ForegroundColor Yellow
-$composeFile = Join-Path $PSScriptRoot "..\docker-compose.yml"
-docker compose -f $composeFile up -d
+Push-Location $repoRoot
+try {
+    $ErrorActionPreference = 'Continue'
+    & (Join-Path $repoRoot 'start-signoz.ps1')
+} finally {
+    $ErrorActionPreference = 'Stop'
+    Pop-Location
+}
 
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[setup] ERROR Failed to start Docker stack" -ForegroundColor Red

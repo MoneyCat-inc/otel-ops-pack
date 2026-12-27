@@ -9,10 +9,12 @@ param(
 
 Write-Host "=== Minimal Health Report Generator ===" -ForegroundColor Cyan
 
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path
+
 function Invoke-HealthCheck {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = 'powershell.exe'
-    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\..\health-check.ps1`" -Mode full"
+    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$repoRoot\health-check.ps1`" -Mode full"
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.UseShellExecute = $false
@@ -25,8 +27,8 @@ function Invoke-HealthCheck {
 
 # Acquire health-check output
 if (-not $HealthCheckOutput) {
-    if ($UseLatestLog -and (Test-Path "$PSScriptRoot\..\logs")) {
-        $latest = Get-ChildItem "$PSScriptRoot\..\logs" -Filter '*health*' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($UseLatestLog -and (Test-Path "$repoRoot\logs")) {
+        $latest = Get-ChildItem "$repoRoot\logs" -Filter '*health*' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
         if ($latest) {
             Write-Host "Using latest log: $($latest.Name)" -ForegroundColor Yellow
             $HealthCheckOutput = Get-Content $latest.FullName -Raw
