@@ -30,7 +30,7 @@ charset-normalizer==3.5.1
     # via requests
 click==8.5.0
     # via uvicorn
-fastapi==0.168.3
+fastapi==0.168.5
     # via -r requirements.in
 frozenlist==1.8.0
     # via
@@ -89,7 +89,7 @@ six==1.17.0
     # via python-dateutil
 starlette==1.11.2
     # via fastapi
-tritonclient==2.75.0
+tritonclient==2.76.0
     # via -r requirements.in
 typing-extensions==4.16.0
     # via
