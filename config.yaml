@@ -22,6 +22,12 @@ receivers:
     channel: Application
     start_at: end
     poll_interval: 200ms
+    # The service writes its own messages into this log, under its own name. Read
+    # back in, they make an outage feed itself: the messages about failed exports
+    # become more logs in the queue (98 of 100 logs after 23 hours without SigNoz,
+    # 2026-12-28).
+    exclude_providers:
+      - otelcol-contrib
   windowseventlog/system:
     channel: System
     start_at: end
@@ -105,12 +111,23 @@ exporters:
       num_consumers: 8
       # Sized for multi-hour outages: items are batches (batch/logs flushes at
       # 200ms), so worst-case ~5 batches/s sustained ≈ 5.5h at 100k; at the
-      # observed ~1 log/s trickle this covers days. Disk-backed via file_storage
+      # ~70 logs an hour measured on 2026-12-28, without the collector's own, this
+      # covers weeks. Disk-backed via file_storage
       # (C:\ProgramData\Otelcol\FileStorage), so RAM impact is bookkeeping only.
       queue_size: 100000
       storage: file_storage
 
 service:
+  telemetry:
+    logs:
+      # The same message at most 10 times in 10 minutes. The default, 10 times in
+      # 10 seconds, let about 3,400 retry messages an hour into the Windows
+      # application log on 2026-12-28; it then reached back only 4 hours.
+      sampling:
+        enabled: true
+        tick: 10m
+        initial: 10
+        thereafter: 0
   extensions:
     - health_check
     - file_storage
