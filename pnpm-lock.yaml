@@ -9,7 +9,7 @@ overrides:
   fast-xml-parser: '>=5.3.4'
   find-my-way: '>=9.10.1'
   fast-json-patch: '>=3.1.3'
-  minimatch: '>=11.0.10'
+  minimatch: '>=11.0.25'
   flatted: '>=3.4.2'
   lodash: '>=4.18.0'
   brace-expansion: '>=1.1.18'
@@ -22,11 +22,11 @@ overrides:
   postcss: '>=8.5.18'
   nanoid: '>=3.3.18'
   '@istanbuljs/load-nyc-config>js-yaml': ^4.3.3
-  deepmerge-ts: '>=8.0.3'
+  deepmerge-ts: '>=9.0.0'
   mysql2: '>=3.25.0'
-  glob@10: ^15.0.5
-  glob@13: ^15.0.5
-  glob@7: ^15.0.5
+  glob@10: ^15.0.14
+  glob@13: ^15.0.14
+  glob@7: ^15.0.14
   '@prisma/config>effect': 3.22.1
 
 importers:
@@ -82,8 +82,8 @@ importers:
         specifier: ^5.3.0
         version: 5.3.0
       glob:
-        specifier: ^15.0.9
-        version: 15.0.9
+        specifier: ^15.0.15
+        version: 15.0.15
       jsonwebtoken:
         specifier: ^9.0.3
         version: 9.0.3
@@ -937,8 +937,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@isaacs/nonrecursive-glob-match@1.1.9':
-    resolution: {integrity: sha512-uXuV6TxU6czn7KUFnzIMwFCv4WJjOQWFViuBHIagewb5IVG4wvziEE6PIecZ68onEFrvfIRFoI1CqsQrKnC3tA==}
+  '@isaacs/nonrecursive-glob-match@1.1.13':
+    resolution: {integrity: sha512-ap2HdFYRGVOtvlEWco4U6rroKG8eFIjVCZPggbCBzctGQ/b/U6AFpfYiQazEkpo7aHxf6e7rJjjuRttbcgCylQ==}
 
   '@istanbuljs/load-nyc-config@1.1.0':
     resolution: {integrity: sha512-VjeHSlIzpv/NyD3N0YuHfXOPDIixcA1q2ZV98wsMqcYlPmv2n3Yb2lYP9XMElnaFVXg5A7YLTeLu6V84uQDjmQ==}
@@ -2874,8 +2874,8 @@ packages:
   deep-is@0.1.4:
     resolution: {integrity: sha512-oIPzksmTg4/MriiaYGO+okXDT7ztn/w3Eptv/+gSIdMdKsJo0u4CfYNFJPy+4SKMuCqGw2wxnA+URMg3t8a/bQ==}
 
-  deepmerge-ts@8.0.3:
-    resolution: {integrity: sha512-akKjGyLp+T+3Qri8/wwvjtQl6AeQFd2Md9+N0l3Qn0Mf1YjM4GtruoE8ZuF8/KEH1dQJN905XhEFTDd9yAuF/Q==}
+  deepmerge-ts@9.0.0:
+    resolution: {integrity: sha512-7BQ3Z4lRn/RnUaMYFEr8o8kwpebOwNM/LApISRI8KQSlQ+ofj7oUh0jp4gYOC1sLI/Oy3b9vgAoJ4CeabWtpWQ==}
     engines: {node: '>=16.9.0'}
 
   deepmerge@4.3.1:
@@ -3349,8 +3349,8 @@ packages:
     resolution: {integrity: sha512-XxwI8EOhVQgWp6iDL+3b0r86f4d6AX6zSU55HfB4ydCEuXLXc5FcYeOu+nnGftS4TEju/11rt4KJPTMgbfmv4A==}
     engines: {node: '>=10.13.0'}
 
-  glob@15.0.9:
-    resolution: {integrity: sha512-EhPyXcDQZ2vj4bNPJp4+W69z70+i0WgA5CwgQhvGfJ7liP7r2hFHBC3n9W6eS/dxWqOgvWLHDw26W/PO7LVsAA==}
+  glob@15.0.15:
+    resolution: {integrity: sha512-pCsvw1D5SH+xXpdQlJvTeWpC7KaiRK0B5odOKqhtRa5UgOOWlsfdT62vjwNqALiNhRpsy9EY9WhlkTmdtE2lZg==}
     engines: {node: 20 || >=22}
 
   globals@16.4.0:
@@ -3964,8 +3964,8 @@ packages:
     resolution: {integrity: sha512-OqbOk5oEQeAZ8WXWydlu9HJjz9WVdEIvamMCcXmuqUYjTknH/sqsWvhQ3vgwKFRR1HpjvNBKQ37nbJgYzGqGcg==}
     engines: {node: '>=6'}
 
-  minimatch@11.0.20:
-    resolution: {integrity: sha512-X7fy4MvfXcAfczUoo+PJm3HGgJQW6AeDXTjrfTSj3CQe7kWrSP34FataWix0jI5+nyhWFoLtnP9nuyKWjpOqhw==}
+  minimatch@11.0.27:
+    resolution: {integrity: sha512-HQaSFmoT5Cy7s1cXEk2XeYHHywac41rzs7TKboATQgUyaXmgEt+V+MEBknUdMkDTSaEdjUm4UPmOCrWUafR9/Q==}
     engines: {node: 20 || >=22}
 
   minimist@1.2.8:
@@ -4164,8 +4164,8 @@ packages:
   path-parse@1.0.7:
     resolution: {integrity: sha512-LDJzPVEEEPR+y48z93A0Ed0yXb8pAByGWo/k5YYdYgpY2/2EsOsksJrq7lOHxryrVOn1ejG6oAp8ahvOIQD8sw==}
 
-  path-scurry@4.1.4:
-    resolution: {integrity: sha512-BbWFe6YCp4XxBVXBsoZwkQWr+hvVJnfVQNIQ8uE1OqLklAdM2WMRtY4qrMQZHyLT7bQPrkoA4HZB7grXy9vCRw==}
+  path-scurry@4.1.6:
+    resolution: {integrity: sha512-s/ShmLvkGuw2IJ86bTLN+/CdttmMGWtmRjpgeaWCgisossA+iAxvIGuwaQvmTjNap7GXDgoN6Dan+X9G7z8I1g==}
     engines: {node: 20 || >=22}
 
   path-to-regexp@8.4.2:
@@ -4684,8 +4684,8 @@ packages:
     resolution: {integrity: sha512-eNRKgb3z66Yp3D2CixVujOUvXLFUTij/zVnV8KRyvFdQwpz7I5DS8UfRkTeLzb64u+dkzDSdelE24izu+zSSUg==}
     engines: {node: ^14.18.0 || >=16.0.0}
 
-  systeminformation@5.33.37:
-    resolution: {integrity: sha512-AD6ZqS80XmeJ5mb3CvANDoii31hAtbCpVGnSgJxCUjiLXiKZY3fnUz68pkGXqJCWTnRl0zkN/7sy5/FomLkbog==}
+  systeminformation@5.33.41:
+    resolution: {integrity: sha512-kd9fuznRcU2bz5fqmrvyTqtP4twHAQuyRwaM0Pp6y1sB0Eyy1kTPp6C79xa1JglwNEfBtkpwGc37g3goKP4PKQ==}
     engines: {node: '>=10.0.0'}
     os: [darwin, linux, win32, freebsd, openbsd, netbsd, sunos, android]
     hasBin: true
@@ -5565,7 +5565,7 @@ snapshots:
     dependencies:
       '@eslint/object-schema': 3.0.5
       debug: 4.4.3
-      minimatch: 11.0.20
+      minimatch: 11.0.27
     transitivePeerDependencies:
       - supports-color
 
@@ -5723,7 +5723,7 @@ snapshots:
   '@img/sharp-win32-x64@0.35.6':
     optional: true
 
-  '@isaacs/nonrecursive-glob-match@1.1.9': {}
+  '@isaacs/nonrecursive-glob-match@1.1.13': {}
 
   '@istanbuljs/load-nyc-config@1.1.0':
     dependencies:
@@ -5850,7 +5850,7 @@ snapshots:
       chalk: 4.1.2
       collect-v8-coverage: 1.0.3
       exit-x: 0.2.2
-      glob: 15.0.9
+      glob: 15.0.15
       graceful-fs: 4.2.11
       istanbul-lib-coverage: 3.2.2
       istanbul-lib-instrument: 6.0.3
@@ -6368,7 +6368,7 @@ snapshots:
     dependencies:
       '@opentelemetry/api': 1.10.0
       '@opentelemetry/instrumentation': 0.303.0(@opentelemetry/api@1.10.0)
-      systeminformation: 5.33.37
+      systeminformation: 5.33.41
     transitivePeerDependencies:
       - supports-color
 
@@ -6849,7 +6849,7 @@ snapshots:
   '@prisma/config@7.10.1':
     dependencies:
       c12: 3.3.4
-      deepmerge-ts: 8.0.3
+      deepmerge-ts: 9.0.0
       effect: 3.22.1
       empathic: 2.0.0
     transitivePeerDependencies:
@@ -7238,7 +7238,7 @@ snapshots:
       '@typescript-eslint/types': 8.76.0
       '@typescript-eslint/visitor-keys': 8.76.0
       debug: 4.4.3
-      minimatch: 11.0.20
+      minimatch: 11.0.27
       semver: 7.8.6
       tinyglobby: 0.2.17
       ts-api-utils: 2.5.0(@typescript/typescript6@6.0.2)
@@ -7489,7 +7489,7 @@ snapshots:
     dependencies:
       ajv: 8.20.0
       fast-json-patch: 3.2.0
-      glob: 15.0.9
+      glob: 15.0.15
       js-yaml: 4.3.3
       json-schema-migrate: 2.0.0
       json5: 2.2.3
@@ -7953,7 +7953,7 @@ snapshots:
 
   deep-is@0.1.4: {}
 
-  deepmerge-ts@8.0.3: {}
+  deepmerge-ts@9.0.0: {}
 
   deepmerge@4.3.1: {}
 
@@ -8253,7 +8253,7 @@ snapshots:
       hasown: 2.0.4
       is-core-module: 2.19.0
       is-glob: 4.0.3
-      minimatch: 11.0.20
+      minimatch: 11.0.27
       object.fromentries: 2.0.8
       object.groupby: 1.0.3
       object.values: 1.2.1
@@ -8281,7 +8281,7 @@ snapshots:
       hasown: 2.0.4
       jsx-ast-utils: 3.3.5
       language-tags: 1.0.9
-      minimatch: 11.0.20
+      minimatch: 11.0.27
       object.fromentries: 2.0.8
       safe-regex-test: 1.1.0
       string.prototype.includes: 2.0.1
@@ -8309,7 +8309,7 @@ snapshots:
       estraverse: 5.3.0
       hasown: 2.0.4
       jsx-ast-utils: 3.3.5
-      minimatch: 11.0.20
+      minimatch: 11.0.27
       object.entries: 1.1.9
       object.fromentries: 2.0.8
       object.values: 1.2.1
@@ -8357,7 +8357,7 @@ snapshots:
       imurmurhash: 0.1.4
       is-glob: 4.0.3
       json-stable-stringify-without-jsonify: 1.0.1
-      minimatch: 11.0.20
+      minimatch: 11.0.27
       natural-compare: 1.4.0
       optionator: 0.9.4
     optionalDependencies:
@@ -8646,10 +8646,10 @@ snapshots:
     dependencies:
       is-glob: 4.0.3
 
-  glob@15.0.9:
+  glob@15.0.15:
     dependencies:
-      minimatch: 11.0.20
-      path-scurry: 4.1.4
+      minimatch: 11.0.27
+      path-scurry: 4.1.6
 
   globals@16.4.0: {}
 
@@ -9000,7 +9000,7 @@ snapshots:
       chalk: 4.1.2
       ci-info: 4.4.0
       deepmerge: 4.3.1
-      glob: 15.0.9
+      glob: 15.0.15
       graceful-fs: 4.2.11
       jest-circus: 30.5.2
       jest-docblock: 30.5.0
@@ -9191,7 +9191,7 @@ snapshots:
       cjs-module-lexer: 2.3.0
       collect-v8-coverage: 1.0.3
       es-module-lexer: 2.3.2
-      glob: 15.0.9
+      glob: 15.0.15
       graceful-fs: 4.2.11
       jest-haste-map: 30.5.1
       jest-message-util: 30.5.1
@@ -9448,9 +9448,9 @@ snapshots:
 
   mimic-fn@2.1.0: {}
 
-  minimatch@11.0.20:
+  minimatch@11.0.27:
     dependencies:
-      '@isaacs/nonrecursive-glob-match': 1.1.9
+      '@isaacs/nonrecursive-glob-match': 1.1.13
       brace-expansion: 5.1.6
 
   minimist@1.2.8: {}
@@ -9650,7 +9650,7 @@ snapshots:
 
   path-parse@1.0.7: {}
 
-  path-scurry@4.1.4: {}
+  path-scurry@4.1.6: {}
 
   path-to-regexp@8.4.2: {}
 
@@ -10239,13 +10239,13 @@ snapshots:
     dependencies:
       '@pkgr/core': 0.3.6
 
-  systeminformation@5.33.37: {}
+  systeminformation@5.33.41: {}
 
   test-exclude@7.0.2:
     dependencies:
       '@istanbuljs/schema': 0.1.6
-      glob: 15.0.9
-      minimatch: 11.0.20
+      glob: 15.0.15
+      minimatch: 11.0.27
 
   thread-stream@4.2.0:
     dependencies:
