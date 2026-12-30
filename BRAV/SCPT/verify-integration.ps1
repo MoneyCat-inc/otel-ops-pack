@@ -1,7 +1,7 @@
 Set-StrictMode -Version 2
 $ErrorActionPreference = "Stop"
 
-Import-Module (Join-Path $PSScriptRoot 'BRAV\SCPT\lib\OtelPorts.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'lib\OtelPorts.psm1') -Force
 $script:OtelPorts = Get-OtelPorts
 
 Write-Host "=== OpenTelemetry Integration Verification ===" -ForegroundColor Green
@@ -10,7 +10,7 @@ $script:allChecksPassed = $true
 $script:checkFailures = New-Object 'System.Collections.Generic.List[string]'
 $canaryId = $null
 $canaryMessage = $null
-$runbookRelativePath = "docs/observability/SIGNOZ_RUNBOOK_BUNDLE.md"
+$runbookRelativePath = "docs/runbooks/windows-collector.md"
 $script:sigNozHeaders = $null
 $envToken = [Environment]::GetEnvironmentVariable('SIGNOZ_API_TOKEN')
 if (-not $envToken) { $envToken = [Environment]::GetEnvironmentVariable('SIGNOZ_API_BEARER') }
@@ -91,7 +91,7 @@ if (Test-Path $collectorExe) {
 $healthOk = $false; $healthError = $null
 foreach ($endpoint in @("http://localhost:13134/healthz")) {
     try {
-        $healthResponse = Invoke-WebRequest -Uri $endpoint -TimeoutSec 5
+        $healthResponse = Invoke-WebRequest -Uri $endpoint -TimeoutSec 5 -UseBasicParsing
         if ($healthResponse.StatusCode -eq 200) { Write-Pass "Collector health endpoint reachable ($endpoint)"; $healthOk = $true; break }
         $healthError = "HTTP $($healthResponse.StatusCode) from $endpoint"; Write-Detail $healthError
     } catch { $healthError = "$endpoint -> $($_.Exception.Message)"; Write-Detail $healthError }
@@ -112,7 +112,7 @@ Write-Host "`n4. SigNoz UI Connectivity:" -ForegroundColor Yellow
 $uiUrl = "http://localhost:8080"; $uiSuccess = $false; $uiError = $null
 for ($attempt = 1; $attempt -le 2 -and -not $uiSuccess; $attempt++) {
     try {
-        $response = Invoke-WebRequest -Uri $uiUrl -TimeoutSec 8
+        $response = Invoke-WebRequest -Uri $uiUrl -TimeoutSec 8 -UseBasicParsing
         if ($response.StatusCode -eq 200) { Write-Pass "SigNoz UI reachable (HTTP 200)"; $uiSuccess = $true }
         else { $uiError = "HTTP $($response.StatusCode)"; Write-Detail "Attempt $attempt -> $uiError" }
     } catch { $uiError = $_.Exception.Message; Write-Detail "Attempt $attempt -> $uiError" }
@@ -314,7 +314,7 @@ try {
 }
 
 # Check GPU sidecar directories
-$gpuDirs = @("sidecars", "gpu-buffers", "sidecars/compression", "sidecars/aggregation", "sidecars/inference")
+$gpuDirs = @("ALFA/APPS/sidecars", "gpu-buffers", "ALFA/APPS/sidecars/compression", "ALFA/APPS/sidecars/aggregation", "ALFA/APPS/sidecars/inference")
 foreach ($dir in $gpuDirs) {
     if (Test-Path $dir) {
         Write-Pass "GPU sidecar directory exists: $dir"
