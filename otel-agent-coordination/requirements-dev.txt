@@ -50,7 +50,7 @@ pluggy==1.6.0
     #   pytest-cov
 pygments==2.21.0
     # via pytest
-pylint==4.2.0
+pylint==4.2.1
     # via -r otel-agent-coordination/requirements-dev.in
 pytest==9.2.0
     # via
