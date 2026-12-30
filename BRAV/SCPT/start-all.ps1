@@ -2,15 +2,23 @@
 
 $ErrorActionPreference = 'Stop'
 
-Write-Host "[start-all] Starting OTel Windows → SigNoz Kit" -ForegroundColor Green
+Write-Host "[start-all] Starting OTel Windows -> SigNoz Kit" -ForegroundColor Green
 
-# Start Docker stack
+# Start Docker stack. start-signoz.ps1 refuses to change the SigNoz version of existing data. It has to
+# run in the repository root, and with PowerShell's default for errors.
 Write-Host "[start-all] Starting SigNoz Docker stack..." -ForegroundColor Yellow
-$composeFile = Join-Path $PSScriptRoot "..\docker-compose.yml"
-docker compose -f $composeFile up -d
+$repoRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+Push-Location $repoRoot
+try {
+    $ErrorActionPreference = 'Continue'
+    & (Join-Path $repoRoot 'start-signoz.ps1')
+} finally {
+    $ErrorActionPreference = 'Stop'
+    Pop-Location
+}
 
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "[start-all] ✗ Failed to start Docker stack" -ForegroundColor Red
+    Write-Host "[start-all] ERROR Failed to start Docker stack" -ForegroundColor Red
     exit 1
 }
 
@@ -22,12 +30,12 @@ Start-Sleep -Seconds 10
 Write-Host "[start-all] Starting Windows OTel Collector service..." -ForegroundColor Yellow
 try {
     Start-Service -Name "otelcol-contrib" -ErrorAction Stop
-    Write-Host "[start-all] ✓ Windows OTel Collector service started" -ForegroundColor Green
+    Write-Host "[start-all] OK Windows OTel Collector service started" -ForegroundColor Green
 } catch {
-    Write-Host "[start-all] ✗ Failed to start Windows OTel Collector service: $_" -ForegroundColor Red
+    Write-Host "[start-all] ERROR Failed to start Windows OTel Collector service: $_" -ForegroundColor Red
     exit 1
 }
 
-Write-Host "[start-all] ✓ All services started successfully!" -ForegroundColor Green
+Write-Host "[start-all] OK All services started successfully!" -ForegroundColor Green
 Write-Host "[start-all] SigNoz UI: http://localhost:8080" -ForegroundColor Cyan
 Write-Host "[start-all] Run .\scripts\verify-integration.ps1 to verify the pipeline" -ForegroundColor Yellow

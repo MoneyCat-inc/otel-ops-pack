@@ -6,13 +6,18 @@ overrides:
   protobufjs: '>=7.5.5'
   fast-xml-parser: '>=5.3.5'
 
+# Since 10.26, pnpm reads this list. The pnpm used before, 10.18.1, ignored it and
+# ran no build script of any package. With false, that stays so. A package that is
+# not listed runs none either, and pnpm names it in a warning. better-sqlite3 needs
+# no build: the package brings its built files along.
 allowBuilds:
-  '@prisma/client': true
-  '@prisma/engines': true
-  better-sqlite3: true
-  core-js: true
-  esbuild: true
-  prisma: true
-  protobufjs: true
-  sharp: true
-  unrs-resolver: true
+  '@parcel/watcher': false
+  '@prisma/client': false
+  '@prisma/engines': false
+  better-sqlite3: false
+  core-js: false
+  esbuild: false
+  prisma: false
+  protobufjs: false
+  sharp: false
+  unrs-resolver: false
