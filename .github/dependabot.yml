@@ -44,6 +44,13 @@ updates:
         applies-to: security-updates
         patterns: ["*"]
 
+  # npm-all takes minor and patch updates only, so that a major version that we can't take yet
+  # no longer holds up the small ones, as Prisma 8 did in #1044 (found 2026-12-30). With that,
+  # this entry can open more than the one pull request that the header speaks of:
+  # - A new major version gets one of its own, but only in a run that finds no npm-all pull
+  #   request open. So merge or close npm-all before Monday's run, about 17:00 UTC.
+  # - As long as a package has a newer major version, its small updates stay out of npm-all,
+  #   too. An entry under `ignore` brings them back.
   - package-ecosystem: "npm"
     directory: "/"
     schedule: { interval: "weekly" }
@@ -51,9 +58,19 @@ updates:
       npm-all:
         applies-to: version-updates
         patterns: ["*"]
+        update-types: ["minor", "patch"]
       npm-security:
         applies-to: security-updates
         patterns: ["*"]
+    # Prisma 8 has no `prisma generate`, which Gate Verification and two Dockerfiles run and
+    # whose output our database code uses. Delete both entries to have Prisma 8 proposed. By
+    # Dependabot's own code, entries that name only `update-types` don't hold back security
+    # updates.
+    ignore:
+      - dependency-name: "prisma"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@prisma/*"
+        update-types: ["version-update:semver-major"]
 
   # Nested npm lockfile outside the root workspace. Found in the 2026-08-23 audit: 10 of the
   # 12 open high-severity Dependabot alerts lived in two such directories and could never get
